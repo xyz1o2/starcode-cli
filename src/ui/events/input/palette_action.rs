@@ -87,7 +87,7 @@ pub(crate) async fn execute_palette_action(
             // If conversation has history, preserve the existing confirmation gate. Only the
             // eventual worker acknowledgement may change the active model display.
             let has_history = state.chat_history.iter().any(|entry| {
-                !entry.is_welcome
+                crate::ui::components::command_feedback::is_session_history_entry(entry)
                     && matches!(
                         entry.entry_type,
                         ChatEntryType::User | ChatEntryType::Assistant

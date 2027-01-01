@@ -1227,7 +1227,7 @@ pub async fn export_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
     ));
 
     for e in &ctx.state.chat_history {
-        if e.is_welcome {
+        if !crate::ui::components::command_feedback::is_session_history_entry(e) {
             continue;
         }
         match e.entry_type {
@@ -1765,13 +1765,7 @@ pub async fn branch_conversation(mut ctx: CommandContext<'_>, args: Vec<String>)
         return Ok(());
     }
 
-    let history: Vec<ChatEntry> = ctx
-        .state
-        .chat_history
-        .iter()
-        .filter(|entry| !entry.is_welcome)
-        .cloned()
-        .collect();
+    let history = crate::ui::components::command_feedback::session_history(&ctx.state.chat_history);
     if history.is_empty() {
         push_msg(&mut ctx, "Nothing to branch yet — the session is empty.");
         return Ok(());
@@ -2610,13 +2604,7 @@ mod runtime_settings_tests {
 /// /fork — 把当前会话复制为一个新会话快照（fork）。
 /// 可带 <prompt>：快照保存后立即在当前会话中以该提示继续。
 pub async fn fork(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
-    let history: Vec<ChatEntry> = ctx
-        .state
-        .chat_history
-        .iter()
-        .filter(|e| !e.is_welcome)
-        .cloned()
-        .collect();
+    let history = crate::ui::components::command_feedback::session_history(&ctx.state.chat_history);
 
     if history.is_empty() {
         push_msg(&mut ctx, "Nothing to fork yet — the session is empty.");
@@ -2767,7 +2755,7 @@ pub(crate) async fn request_note(
 ) -> CommandResult {
     use crate::runtime::messages::NoteKind;
     let has_content = ctx.state.chat_history.iter().any(|e| {
-        !e.is_welcome
+        crate::ui::components::command_feedback::is_session_history_entry(e)
             && matches!(
                 e.entry_type,
                 crate::types::ChatEntryType::User | crate::types::ChatEntryType::Assistant
@@ -3429,5 +3417,208 @@ mod conversation_parity_tests {
         )
         .await
         .unwrap();
+    }
+
+    fn command_card(content: &str) -> ChatEntry {
+        ChatEntry::assistant(content)
+            .with_streaming(false)
+            .with_status(crate::types::EntryStatus::Success)
+            .with_group_id("command-card:7:result:help")
+    }
+
+    /// 临时项目目录；`/export` 按进程 cwd 写 `star-exports/`。
+    struct ExportProject {
+        original_dir: std::path::PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ExportProject {
+        fn new() -> Self {
+            let original_dir = std::env::current_dir().expect("read original working directory");
+            let directory = tempfile::tempdir().expect("create temporary project");
+            crate::core::utils::paths::set_current_dir(directory.path())
+                .expect("enter temporary project");
+            Self {
+                original_dir,
+                _directory: directory,
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self._directory.path()
+        }
+    }
+
+    impl Drop for ExportProject {
+        fn drop(&mut self) {
+            crate::core::utils::paths::set_current_dir(&self.original_dir)
+                .expect("restore working directory");
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_and_fork_saved_history_skips_command_cards() {
+        for command in ["branch", "fork"] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            state.chat_history = vec![
+                ChatEntry::user("keep this conversation"),
+                command_card("CARD-SHOULD-NOT-BE-SAVED"),
+                ChatEntry::assistant("original reply").with_streaming(false),
+            ];
+
+            let (agent_tx, mut agent_rx) = mpsc::channel(8);
+            let saved = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+            let saved_for_worker = saved.clone();
+            let worker = tokio::spawn(async move {
+                while let Some(request) = agent_rx.recv().await {
+                    if let AgentRequest::SaveSession {
+                        id,
+                        history,
+                        response,
+                        ..
+                    } = request
+                    {
+                        let contents = history
+                            .iter()
+                            .map(|entry| entry.content.clone())
+                            .collect::<Vec<_>>();
+                        saved_for_worker.lock().unwrap().push((id, contents));
+                        let _ = response.send(Ok(())).await;
+                    }
+                }
+            });
+
+            let args = if command == "branch" {
+                vec!["feature".to_string()]
+            } else {
+                Vec::new()
+            };
+            crate::commands::handle_command(
+                command,
+                args,
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+
+            let saved = saved.lock().unwrap().clone();
+            // branch 保存原会话 + 分支各一次，fork 保存一次。
+            let expected_saves = if command == "branch" { 2 } else { 1 };
+            assert_eq!(saved.len(), expected_saves, "{command} saved: {saved:?}");
+            for (id, contents) in &saved {
+                assert_eq!(
+                    contents,
+                    &vec![
+                        "keep this conversation".to_string(),
+                        "original reply".to_string()
+                    ],
+                    "saved history for {id} leaked a command card"
+                );
+            }
+            worker.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_and_fork_refuse_history_with_only_cards() {
+        for command in ["branch", "fork"] {
+            let mut state = crate::ui::state::ChatState::test_fixture();
+            state.chat_history = vec![
+                ChatEntry::assistant("welcome").with_welcome(),
+                command_card("### /help"),
+            ];
+            let (agent_tx, mut agent_rx) = mpsc::channel(4);
+
+            crate::commands::handle_command(
+                command,
+                Vec::new(),
+                CommandContext {
+                    state: &mut state,
+                    agent_tx: &agent_tx,
+                },
+            )
+            .await
+            .unwrap();
+
+            assert!(agent_rx.try_recv().is_err(), "nothing to save yet");
+            let output = state
+                .chat_history
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let expected = if command == "branch" {
+                "Nothing to branch yet"
+            } else {
+                "Nothing to fork yet"
+            };
+            assert!(output.contains(expected), "{command}: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn export_conversation_skips_command_cards() {
+        let project = ExportProject::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::user("real question"),
+            command_card("CARD-SHOULD-NOT-EXPORT"),
+            ChatEntry::assistant("real answer").with_streaming(false),
+        ];
+        let (agent_tx, _agent_rx) = mpsc::channel(2);
+
+        export_conversation(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let dir = project.path().join("star-exports");
+        let files = std::fs::read_dir(&dir)
+            .expect("export directory")
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let exported = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(exported.contains("real question"));
+        assert!(exported.contains("real answer"));
+        assert!(
+            !exported.contains("CARD-SHOULD-NOT-EXPORT"),
+            "command card leaked into /export"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_with_only_command_cards_sends_no_generate_note() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::assistant("welcome").with_welcome(),
+            command_card("### /help"),
+        ];
+        let (agent_tx, mut agent_rx) = mpsc::channel(4);
+
+        crate::commands::handle_command(
+            "summary",
+            Vec::new(),
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(agent_rx.try_recv().is_err(), "no GenerateNote expected");
+        assert_eq!(
+            state.chat_history.last().unwrap().content,
+            "No messages to summarize."
+        );
     }
 }

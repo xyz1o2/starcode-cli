@@ -916,6 +916,7 @@
   "ui.status.cleared": "Conversation cleared",
   "ui.status.copied_code_block": "Code block copied to clipboard",
   "ui.status.nothing_to_clear": "Nothing to clear",
+  "cmd.chat.save.empty": "Nothing to save yet — the conversation is empty.",
   "ui.thinking.expand_hint": "(ctrl+o to expand)",
   "ui.thinking.in_progress": "Thinking",
   "ui.thinking.past": "Thought",

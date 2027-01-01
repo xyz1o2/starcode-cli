@@ -916,6 +916,7 @@
   "ui.status.cleared": "对话已清除",
   "ui.status.copied_code_block": "已复制代码块到剪贴板",
   "ui.status.nothing_to_clear": "没有可清除的内容",
+  "cmd.chat.save.empty": "暂无可保存的内容 — 当前会话为空。",
   "ui.thinking.expand_hint": "(ctrl+o 展开思考)",
   "ui.thinking.in_progress": "思考中",
   "ui.thinking.past": "思考过",

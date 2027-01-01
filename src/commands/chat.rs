@@ -29,7 +29,8 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     };
 
     let mut md = String::from("# Session Export\n\n");
-    for entry in &ctx.state.chat_history {
+    let history = crate::ui::components::command_feedback::session_history(&ctx.state.chat_history);
+    for entry in &history {
         let role = match entry.entry_type {
             crate::types::ChatEntryType::User => "user",
             crate::types::ChatEntryType::Assistant => "assistant",
@@ -56,12 +57,21 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     ctx.state.current_status_line = Some(format!(
         "Session exported to {} ({} messages)",
         path.display(),
-        ctx.state.chat_history.len()
+        history.len()
     ));
     Ok(())
 }
 
 async fn save(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
+    let history = crate::ui::components::command_feedback::session_history(&ctx.state.chat_history);
+    if history.is_empty() {
+        ctx.state.chat_history.push(
+            ChatEntry::assistant(crate::core::i18n::t1("cmd.chat.save.empty"))
+                .with_streaming(false),
+        );
+        return Ok(());
+    }
+
     let tag = if args.is_empty() {
         Local::now().format("%Y%m%d_%H%M%S").to_string()
     } else {
@@ -71,12 +81,7 @@ async fn save(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     request_session_save(
         ctx.agent_tx,
         tag.clone(),
-        ctx.state
-            .chat_history
-            .iter()
-            .filter(|entry| !entry.is_welcome)
-            .cloned()
-            .collect(),
+        history,
         ctx.state.token_usage.clone(),
     )
     .await?;
@@ -133,12 +138,7 @@ pub(crate) async fn save_conversation_for_clear(
     state: &mut crate::ui::state::ChatState,
     agent_tx: &mpsc::Sender<AgentRequest>,
 ) -> Result<Option<String>, String> {
-    let history: Vec<ChatEntry> = state
-        .chat_history
-        .iter()
-        .filter(|entry| !entry.is_welcome)
-        .cloned()
-        .collect();
+    let history = crate::ui::components::command_feedback::session_history(&state.chat_history);
     if history.is_empty() {
         return Ok(None);
     }
@@ -254,6 +254,12 @@ pub(crate) fn restore_session_history(
     last_usage: Option<StarUsage>,
     resumed_label: &str,
 ) {
+    // 旧会话文件里可能残留命令卡片，恢复时与保存路径使用同一过滤规则。
+    let restored_history: Vec<ChatEntry> = restored_history
+        .iter()
+        .filter(|entry| crate::ui::components::command_feedback::is_session_history_entry(entry))
+        .cloned()
+        .collect();
     let restored_len = restored_history.len();
 
     state.chat_history = restored_history;
@@ -332,9 +338,236 @@ mod tests {
     use super::{
         request_session_save, restore_session_history, save_conversation_for_clear, AgentRequest,
     };
+    use crate::commands::execution::CommandContext;
     use crate::types::ChatEntry;
     use std::time::Instant;
     use tokio::sync::mpsc;
+
+    fn command_card(content: &str) -> ChatEntry {
+        ChatEntry::assistant(content)
+            .with_streaming(false)
+            .with_status(crate::types::EntryStatus::Success)
+            .with_group_id("command-card:99:result:help")
+    }
+
+    /// 隔离的临时项目目录；`share` 按进程 cwd 解析 `.star/exports`。
+    struct ShareProject {
+        original_dir: std::path::PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ShareProject {
+        fn new() -> Self {
+            let original_dir = std::env::current_dir().expect("read original working directory");
+            let directory = tempfile::tempdir().expect("create temporary project");
+            crate::core::utils::paths::set_current_dir(directory.path())
+                .expect("enter temporary project");
+            Self {
+                original_dir,
+                _directory: directory,
+            }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self._directory.path()
+        }
+    }
+
+    impl Drop for ShareProject {
+        fn drop(&mut self) {
+            crate::core::utils::paths::set_current_dir(&self.original_dir)
+                .expect("restore working directory");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_save_skips_welcome_and_command_cards() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::assistant("welcome").with_welcome(),
+            ChatEntry::user("first question"),
+            command_card("### /help"),
+            ChatEntry::assistant("first answer").with_streaming(false),
+            ChatEntry::user("second question"),
+        ];
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+        let worker = tokio::spawn(async move {
+            let request = agent_rx.recv().await.expect("save request");
+            let AgentRequest::SaveSession {
+                history, response, ..
+            } = request
+            else {
+                panic!("expected SaveSession");
+            };
+            let contents = history
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contents,
+                vec!["first question", "first answer", "second question"]
+            );
+            assert!(
+                history
+                    .iter()
+                    .all(|entry| !crate::ui::components::command_feedback::is_command_card(entry)),
+                "command cards must not be saved"
+            );
+            response.send(Ok(())).await.unwrap();
+        });
+
+        super::save(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            &["tag".to_string()],
+        )
+        .await
+        .unwrap();
+        worker.await.unwrap();
+        assert_eq!(
+            state.current_status_line.as_deref(),
+            Some("Session saved as 'tag'")
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_save_with_only_cards_does_not_send_save_session() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![command_card("### /help")];
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+
+        super::save(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            &["tag".to_string()],
+        )
+        .await
+        .unwrap();
+
+        assert!(agent_rx.try_recv().is_err(), "nothing to save yet");
+        assert_eq!(
+            state.chat_history.last().unwrap().content,
+            crate::core::i18n::t1("cmd.chat.save.empty")
+        );
+        assert!(state.current_status_line.is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_save_with_only_cards_returns_none_without_sending() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::assistant("welcome").with_welcome(),
+            command_card("### /clear"),
+        ];
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+
+        let saved = save_conversation_for_clear(&mut state, &agent_tx)
+            .await
+            .unwrap();
+
+        assert!(saved.is_none());
+        assert!(agent_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_save_drops_command_cards_but_keeps_conversation() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::user("question"),
+            command_card("### /help"),
+            ChatEntry::assistant("answer").with_streaming(false),
+        ];
+        state.active_session_id = Some("active-session".to_string());
+        let (agent_tx, mut agent_rx) = mpsc::channel(2);
+        let worker = tokio::spawn(async move {
+            let request = agent_rx.recv().await.expect("save request");
+            let AgentRequest::SaveSession {
+                history, response, ..
+            } = request
+            else {
+                panic!("expected SaveSession");
+            };
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|entry| entry.content.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["question", "answer"]
+            );
+            response.send(Ok(())).await.unwrap();
+        });
+
+        let saved = save_conversation_for_clear(&mut state, &agent_tx)
+            .await
+            .unwrap();
+        assert_eq!(saved.as_deref(), Some("active-session"));
+        worker.await.unwrap();
+    }
+
+    #[test]
+    fn restore_session_history_skips_command_cards() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        restore_session_history(
+            &mut state,
+            vec![
+                command_card("### /help"),
+                ChatEntry::user("restored"),
+                ChatEntry::assistant("answer").with_streaming(false),
+            ],
+            None,
+            "'saved'",
+        );
+
+        assert_eq!(state.chat_history.len(), 2);
+        assert_eq!(state.chat_history[0].content, "restored");
+        assert_eq!(state.chat_history[1].content, "answer");
+        assert_eq!(state.chat_list_state.selected(), Some(1));
+        assert_eq!(
+            state.current_status_line.as_deref(),
+            Some("Resumed session 'saved' (2 messages)")
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_share_exports_only_conversation_entries() {
+        let _project = ShareProject::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::user("real question"),
+            command_card("CARD-SHOULD-NOT-EXPORT"),
+            ChatEntry::assistant("real answer").with_streaming(false),
+        ];
+        let (agent_tx, _agent_rx) = mpsc::channel(2);
+
+        super::share(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            &["card-share-test".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let path = _project
+            .path()
+            .join(".star")
+            .join("exports")
+            .join("session_card-share-test.md");
+        let exported = std::fs::read_to_string(&path).expect("share export file");
+        assert!(exported.contains("real question"));
+        assert!(exported.contains("real answer"));
+        assert!(
+            !exported.contains("CARD-SHOULD-NOT-EXPORT"),
+            "command card leaked into share export"
+        );
+        let status = state.current_status_line.expect("status line");
+        assert!(status.contains("(2 messages)"), "got: {status}");
+    }
 
     #[test]
     fn restoring_history_resets_old_stream_and_tool_state() {

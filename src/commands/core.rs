@@ -619,7 +619,7 @@ pub async fn clear(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
         .state
         .chat_history
         .iter()
-        .any(|e| !e.is_welcome && !crate::ui::components::command_feedback::is_command_card(e))
+        .any(|e| crate::ui::components::command_feedback::is_session_history_entry(e))
     {
         ctx.state.pending_clear_name = if args.is_empty() {
             None

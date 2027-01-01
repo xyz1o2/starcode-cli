@@ -413,6 +413,104 @@ fn restore_initial_session_keeps_welcome_and_confirmed_usage() {
     assert_eq!(state.cache_creation_tokens, 0);
 }
 
+fn command_card(content: &str) -> ChatEntry {
+    ChatEntry::assistant(content)
+        .with_streaming(false)
+        .with_status(crate::types::EntryStatus::Success)
+        .with_group_id("command-card:42:result:help")
+}
+
+#[test]
+fn restore_initial_session_state_drops_command_cards() {
+    let mut state = ChatState::test_fixture();
+    let welcome_len = state.chat_history.len();
+
+    restore_initial_session_state(
+        &mut state,
+        vec![
+            command_card("CARD-FROM-OLD-SESSION"),
+            ChatEntry::user("restored"),
+            ChatEntry::assistant("reply").with_streaming(false),
+        ],
+        None,
+        Some("legacy-id".to_string()),
+    );
+
+    assert_eq!(state.chat_history.len(), welcome_len + 2);
+    assert!(state.chat_history.iter().all(|entry| {
+        entry.content != "CARD-FROM-OLD-SESSION"
+            && !crate::ui::components::command_feedback::is_command_card(entry)
+    }));
+    assert_eq!(state.chat_history[welcome_len].content, "restored");
+    assert_eq!(state.chat_history[welcome_len + 1].content, "reply");
+}
+
+#[tokio::test]
+async fn exit_snapshot_saves_conversation_without_command_cards() {
+    let mut config_params = crate::core::config::ConfigParameters::default();
+    config_params.session_id = "exit-card-test".to_string();
+    let config = Arc::new(crate::core::config::Config::new(config_params));
+
+    let mut state = ChatState::test_fixture();
+    state.chat_history = vec![
+        command_card("CARD-AT-EXIT"),
+        ChatEntry::user("exit question"),
+        ChatEntry::assistant("exit answer").with_streaming(false),
+    ];
+
+    let (agent_tx, mut agent_rx) = mpsc::channel(4);
+    let worker = tokio::spawn(async move {
+        let Some(AgentRequest::SaveSession {
+            id,
+            history,
+            response,
+            ..
+        }) = agent_rx.recv().await
+        else {
+            panic!("expected SaveSession");
+        };
+        assert_eq!(id, "auto-exit-card-test");
+        assert_eq!(
+            history
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["exit question", "exit answer"]
+        );
+        response.send(Ok(())).await.unwrap();
+        let Some(AgentRequest::Shutdown { response }) = agent_rx.recv().await else {
+            panic!("expected Shutdown");
+        };
+        response.send(Ok(())).await.unwrap();
+    });
+
+    let saved = persist_session_on_exit(&config, &state, &agent_tx).await;
+    assert_eq!(saved.as_deref(), Some("auto-exit-card-test"));
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn exit_snapshot_with_only_command_cards_shuts_down_without_saving() {
+    let mut config_params = crate::core::config::ConfigParameters::default();
+    config_params.session_id = "exit-card-only".to_string();
+    let config = Arc::new(crate::core::config::Config::new(config_params));
+
+    let mut state = ChatState::test_fixture();
+    state.chat_history = vec![command_card("### /help")];
+
+    let (agent_tx, mut agent_rx) = mpsc::channel(4);
+    let worker = tokio::spawn(async move {
+        let Some(AgentRequest::Shutdown { response }) = agent_rx.recv().await else {
+            panic!("expected Shutdown without SaveSession");
+        };
+        response.send(Ok(())).await.unwrap();
+    });
+
+    let saved = persist_session_on_exit(&config, &state, &agent_tx).await;
+    assert!(saved.is_none());
+    worker.await.unwrap();
+}
+
 #[test]
 fn exit_session_id_preserves_resumed_canonical_identity() {
     let mut fresh = crate::core::config::ConfigParameters::default();
