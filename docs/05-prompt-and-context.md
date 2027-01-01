@@ -8,9 +8,9 @@
 
 ### 1. 运行路径与边界
 
-主代理由 `src/agent/agent_run.rs` 选择 `PromptMode::Agent`，Explorer 使用独立模式。`src/agent/prompt_builder.rs` 组装身份、模式、安全策略、提醒、工具指南及项目上下文；`system-prompt.md` 不是当前主代理唯一或默认的完整提示词。
+主代理由 `src/agent/agent_run.rs` 选择 `PromptMode::Agent`，Explorer 使用独立模式。`src/agent/prompt_builder.rs` 组装身份、模式、安全策略、提醒、工具指南及显式传入的项目指令；`system-prompt.md` 不是当前主代理唯一或默认的完整提示词。项目约定文件（`STAR.md`、`STARCODE.md`、`AGENTS.md`、`CLAUDE.md` 等）不再由代码自动发现或注入：模型开工时先查看项目根目录，自行读取与任务相关的约定文件。
 
-- 静态指南与准静态项目上下文分块，动态 Git 状态、检索结果和任务提示放在当轮上下文。
+- 静态指南与准静态分块，动态 Git 状态、检索结果和任务提示放在当轮上下文。
 - 核心工具指南由 bundle 加载，长尾工具通过 ToolSearch 按需发现。
 - 工具参数 schema 也是提示词的一部分；只改 Markdown 不保证模型收到的契约已统一。
 - 外部目录可覆盖内嵌提示词。测试内嵌版本通过，不代表用户的覆盖文件已经同步。

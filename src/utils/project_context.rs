@@ -8,7 +8,8 @@ mod scoped;
 pub(crate) use scoped::{load_scoped_instructions, ScopedInstructions};
 
 const PROJECT_CONTEXT_CACHE_TTL_SECS: u64 = 30;
-/// 注入到 system prompt 的 STAR.md / STARCODE.md 最大字符数
+/// 项目约定文件（STAR.md / STARCODE.md / AGENTS.md）合并时的最大字符数。
+/// 仅供 /init、/doctor、诊断等显式工具使用；PromptBuilder 不再自动加载。
 const DEFAULT_PROJECT_CONTEXT_MAX_CHARS: usize = 8000;
 
 /// `@path` 导入的最大展开深度（imports 不能无限嵌套，

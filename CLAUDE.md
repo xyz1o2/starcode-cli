@@ -53,7 +53,7 @@ UI --AgentRequest--> agent_worker --StreamMessage--> UI
 - `src/runtime/messages.rs` 是 UI/agent 协议的首要入口，定义所有 `AgentRequest` 与 `StreamMessage`。
 - `src/ui/services/worker.rs` 先排空 `steering_queue`，因此中断/转向优先于普通队列；消息处理进入 `runtime::agent_runtime`。
 - `src/ui/services/stream/mod.rs::handle_stream_update` 是把每种 `StreamMessage` 转成 `ChatState` 变化的集中匹配点；模型列表同步、缓存预填充与候选集合并位于子模块 `stream/model_list.rs`，由父模块重导出以保持命令与输入处理的调用路径不变。
-- `src/ui/app/runtime.rs` 负责 tokio 渲染线程、TTY 读键线程、agent task 和 ANR watchdog。不要在 TUI 渲染路径打印；使用 `utils::logging` 的文件日志（默认 `.star/logs/starcode_debug.log` 和 `.star/logs/agent.log`，可由 `STAR_LOG_DIR` 调整，`STAR_LOG_ENABLED=0` 关闭）。
+- `src/ui/app/runtime/mod.rs` 负责 tokio 渲染线程、TTY 读键线程、agent task 和 ANR watchdog。不要在 TUI 渲染路径打印；使用 `utils::logging` 的文件日志（默认 `.star/logs/starcode_debug.log` 和 `.star/logs/agent.log`，可由 `STAR_LOG_DIR` 调整，`STAR_LOG_ENABLED=0` 关闭）。
 
 外部 harness 的现有接口：
 
@@ -141,14 +141,14 @@ steering 会把 assistant 输出切成两半，用户消息插在中间，因此
 - watcher 与 `CodebaseSearchTool` 共享 `search_cache::shared_search_cache()`，否则后台索引不会被工具复用。
 - 引擎缓存是真实 LRU，6 个槽位；查询结果缓存也是 LRU，256 条。`get_engine` 命中会把条目提到队首，不要退回 HashMap + 随机淘汰。
 - stopwords 不进入 index，否则高频词会压低真实匹配。
-- `should_trigger_codebase_search_with_flag` 只判断 enabled/attempted/tool presence；query 形状由 `score_rank_locate_route` 决定。"why/explain" 是评分惩罚，不是 veto。
-- 冷索引返回 `Warming` 时，agent 应等待索引后重试，而不是依赖模型自行重试。
+- `CodebaseSearch` 是 `CORE_TOOL_NAMES` 里的常驻核心工具；它不按 query 形状自动触发或否决，调用与否由模型按工具描述决定。中文请求先经 `normalize_codebase_search_query` 改写成代码侧检索词（带仓库词表锚点），不要假设中文问题能直接命中英文 identifier。
+- 冷索引返回 `Warming` 时，agent 会先等待索引（`STAR_CODEBASE_SEARCH_WARMUP_WAIT_MS`，默认 8000ms），并在未就绪时给出 ripgrep 字面兜底；不要依赖模型自行重试。
 
 ## Prompts、配置与环境变量
 
 系统 prompt 和 tool description 在 `src/core/prompts/system-prompts/` 的 `.md` 中，通过 `rust_embed` 内嵌。运行时覆盖顺序为：`STAR_PROMPT_DIR` → `~/.starcode/prompts/` → `./.star/prompts/` → embedded。tool description 的 frontmatter `description:` 进入 schema，文件 body 进入 system prompt；改模型看到的工具说明时编辑 `.md`，并检查 `tool_descriptions.rs` 的 registry-name mapping。
 
-配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`；项目上下文会合并 `STAR.md`、`STARCODE.md`、`AGENTS.md`（不再读取 `CLAUDE.md` / `.claude/CLAUDE.md` / `CLAUDE.local.md`），`AGENTS.override.md` 在单目录内独占；默认最多注入 8000 字符，`STAR_PROJECT_CONTEXT_MAX_CHARS` 可覆盖。
+配置路径统一经过 `Storage`，不要手写 `.star` 路径。全局设置是 `~/.star/settings.json`，项目设置是 `./.star/settings.json`。项目约定文件（`STAR.md`、`STARCODE.md`、`AGENTS.md`、`CLAUDE.md` 等）不再由代码自动发现或注入：模型开工时先查看项目根目录，自行读取与任务相关的约定文件。`src/utils/project_context.rs` 仍保留供 `/init`、`/doctor`、诊断等显式工具使用的查找与合并函数，但 `PromptBuilder` 不再调用其自动加载路径。
 
 环境变量多在使用点直接读取，没有集中 registry；文档级清单与消费点由 `src/core/star_env_registry.rs` 的测试校验。常用变量包括 `STAR_API_KEY`、`STAR_BASE_URL`、`STAR_MODEL`、`STAR_CONTEXT_WINDOW`、`STAR_AUTO_COMPACT`、`STAR_TOOL_TIMEOUT_SECS`、`STAR_LOG_ENABLED`、`STAR_LOG_DIR`、`STAR_PROMPT_DIR`。
 
@@ -166,9 +166,9 @@ self-tuning 的优先级是 `override > env > default`，仅允许真正按使�
 
 工具确认链路是：`PolicyEngine::check` → `MessageBus` → worker/`runtime/confirmation_bridge.rs` → `StreamMessage::ToolConfirmationRequest` → `AgentRequest::ConfirmTool`。
 
-`ApprovalMode` 为 `Default`、`AcceptEdits`、`Plan`、`BypassPermissions`、`Auto`。显式 `ask` rule 优先于 session/persisted grant；显式 `deny` 优先级最高，包括 bypass。`AskUser` 的默认 fallback 不等于匹配了显式 ask rule，只有 `CheckResult::explicit_rule` 能证明来源。
+`ApprovalMode` 为 `Default`、`AcceptEdits`、`Plan`、`BypassPermissions`、`DontAsk`、`Auto`。显式 `ask` rule 优先于 session/persisted grant；显式 `deny` 优先级最高，包括 bypass。`AskUser` 的默认 fallback 不等于匹配了显式 ask rule，只有 `CheckResult::explicit_rule` 能证明来源。
 
-`ToolExecutor::pass_gate` 只有 `Gate::Open` / `Gate::Closed(reason)`，确认等待没有 timeout：`await_tool_decision` 只在用户决定、abort、bus close 或 `NoOneToAsk` 时结束。拒绝是 `Ok(confirmed == false)`，不是 error。watchdog 只能包住 `invocation.execute(...)`，不能包住用户确认等待或整个 `execute_batch`。
+`ToolExecutor::pass_gate` 的结论是 `Gate::Open` / `Gate::Closed(reason)`，以及 hook 改写参数后重走门禁的 `Gate::Rebuild(input, state)`（最多一次，重建后仍重查全部硬门禁）。确认等待没有 timeout：`await_tool_decision` 只在用户决定、abort、bus close 或 `NoOneToAsk` 时结束。拒绝是 `Ok(confirmed == false)`，不是 error。watchdog 只能包住 `invocation.execute(...)`，不能包住用户确认等待或整个 `execute_batch`。
 
 权限缓存必须先读再写：`requires_invocation_confirmation()` 不是阻止读取 grant 的 veto。项目 grant 必须落在最近的 `<project>/.star`，不能错误地落到 `~/.star`；使用 `paths::find_nearest_project_star_dir` / `Storage`。
 

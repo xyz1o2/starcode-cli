@@ -15,13 +15,16 @@ pub async fn build_report(transcript_path: Option<PathBuf>) -> String {
     let mut report = String::from("# StarCode Doctor Report\n\n");
     let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
 
-    // 1. Check Project Context
+    // 1. 项目约定文件（不自动加载，由模型从项目根目录自行读取）
     let context_file = crate::utils::project_context::find_project_context_file(&cwd);
     if let Some(path) = context_file {
-        report.push_str(&format!("Project Context: Found at `{}`\n", path.display()));
+        report.push_str(&format!(
+            "Project Context: Found at `{}` (not auto-loaded; the model reads it from the project root)\n",
+            path.display()
+        ));
     } else {
         report.push_str(
-            "Project Context: Missing `STAR.md` / `STARCODE.md` (Run `/init` to create)\n",
+            "Project Context: No convention file in the project root; the model reads the ones it needs when it starts work (run `/init` to create one)\n",
         );
     }
 

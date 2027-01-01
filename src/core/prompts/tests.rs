@@ -165,20 +165,27 @@ fn test_task_agent_usage_render() {
     assert!(output.contains("narrower question"));
 }
 
+/// 委派说明的权威文件是 `system-prompt-task-agent-usage.md`；`tool-description-runagent.md`
+/// 只保留参数速查与指向权威文件的一句话，不再重复整套协议。
 #[test]
 fn embedded_delegation_prompts_keep_scope_and_review_roles_explicit() {
+    let usage = loader::embedded_prompt("system-prompt-task-agent-usage.md").unwrap();
     let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
     let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
-    assert!(tool.contains("one core question"));
-    assert!(tool.contains("Breadth alone is not a reason to delegate"));
+    assert!(usage.contains("one core question"));
+    assert!(usage.contains("Breadth alone is not a reason to delegate"));
     assert!(!tool.contains("**Use for**: broad cross-file exploration"));
     assert!(explorer.contains("Before searching"));
     assert!(explorer.contains("return the scope gap and a proposed narrower question"));
     assert!(explorer.contains("without tracing downstream subsystems"));
     assert!(explorer.contains("Do not read the full file and then reread overlapping ranges"));
-    assert!(tool.contains("not open-ended bug/security auditing"));
-    assert!(tool.contains("Do not automatically increase `max_rounds`"));
-    assert!(tool.contains("Agent IDs belong to `TaskOutput`"));
+    assert!(usage.contains("not open-ended bug/security auditing"));
+    assert!(usage.contains("Do not automatically increase `max_rounds`"));
+    assert!(usage.contains("Agent IDs belong to `TaskOutput`"));
+    // runagent 仍保留类型/参数速查，并指向权威文件。
+    assert!(tool.contains("Task Delegation Protocol in your system prompt"));
+    assert!(tool.contains("`search_breadth`"));
+    assert!(tool.contains("`resume`"));
     let bash_output = loader::embedded_prompt("tool-description-bashtaskoutput.md").unwrap();
     let task_get = loader::embedded_prompt("tool-description-taskget.md").unwrap();
     assert!(bash_output.contains("Agent/subagent IDs"));
@@ -192,18 +199,15 @@ fn embedded_delegation_prompts_keep_scope_and_review_roles_explicit() {
 #[test]
 fn embedded_delegation_prompts_require_count_and_actionable_handoff() {
     let usage = loader::embedded_prompt("system-prompt-task-agent-usage.md").unwrap();
-    let tool = loader::embedded_prompt("tool-description-runagent.md").unwrap();
     let explorer = loader::embedded_prompt("system-prompt-explorer.md").unwrap();
 
     // 数量是本轮派工决策，不把通常上限误当必须填满的配额。
-    for prompt in [&usage, &tool] {
-        assert!(prompt.contains("exact number being launched"));
-        assert!(prompt.contains("each agent's concrete question and deliverable"));
-        assert!(prompt.contains("two is not a target to fill"));
-        assert!(prompt.contains("main agent's distinct work"));
-    }
+    assert!(usage.contains("exact number being launched"));
+    assert!(usage.contains("each agent's concrete question and deliverable"));
+    assert!(usage.contains("two is not a target to fill"));
+    assert!(usage.contains("main agent's distinct work"));
     // 范围不能替代行动目标；普通完成必须交回，而非无限等待下一单。
-    for prompt in [&usage, &tool, &explorer] {
+    for prompt in [&usage, &explorer] {
         assert!(prompt.contains("A file scope alone does not say what to do"));
         assert!(prompt.contains("end the current run"));
     }

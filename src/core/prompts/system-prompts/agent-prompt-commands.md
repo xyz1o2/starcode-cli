@@ -14,6 +14,7 @@ Ground every claim in files you actually read and cite them as `path:line`.
 
 ## prompt: code-review-ext
 Review {target} for correctness, bugs, and security issues.
+Report findings most-severe first as `file:line — defect — failure scenario — fix`; state explicitly when nothing is found.
 
 ## prompt: code-review
 Run a strict code review for {target}; focus on correctness bugs, behavioral regressions, security issues, and missing tests, ordered by severity.
@@ -48,13 +49,13 @@ Primary objective: {description}.
 Preferred tools: {tools}. Use only necessary tools.
 
 ## prompt: explain-code
-Explain how {target} works
+Explain how {target} works. Cover the entry point, the main call path with `file:line` references, and any non-obvious behavior; keep it concise.
 
 ## prompt: forget
 Remove memory entries related to: "{keyword}".
 
 ## prompt: gen-docs
-Generate documentation for {target}
+Generate documentation for {target}. Cover purpose, public API, usage examples, and edge cases; cite the source files you read.
 
 ## prompt: init-existing
 IMPORTANT: Existing project guidance is at {target}. Read it first, then suggest and apply specific, evidence-based improvements. Do not discard or silently overwrite its existing content.
@@ -120,19 +121,19 @@ Review {target} for correctness bugs, behavioral regressions, security issues, a
 Run: {command}
 
 ## prompt: run-format
-Run the project formatter on changed files
+Run the project formatter on changed files. Report the command, exit code, and which files were reformatted.
 
 ## prompt: run-lint
-Run the project linter and report issues
+Run the project linter and report issues. Include the command run, its actual exit code, and each issue with `file:line`; state when no linter is configured.
 
 ## prompt: run
 Launch and drive {target} to see it working.
 
 ## prompt: run-tests-filter
-Run tests matching: {filter}
+Run tests matching: {filter}. Report the command, exit code, and pass/fail counts; include failing test names and their error output.
 
 ## prompt: run-tests
-Run the project test suite
+Run the project test suite. Report the command, exit code, and pass/fail counts; include failing test names and their error output.
 
 ## prompt: security-review
 Complete a security review of {target}. Check for injection risks, authentication bypass, insecure data handling, dependency vulnerabilities, exposed secrets, unsafe deserialization, privilege escalation paths, and supply chain risks.
@@ -141,10 +142,10 @@ Complete a security review of {target}. Check for injection risks, authenticatio
 Review {target} for simplification and efficiency improvements. Show the current code and the simplified version.
 
 ## prompt: suggest-optimize
-Suggest performance optimizations for {target}
+Suggest performance optimizations for {target}. For each, give `file:line`, the measured or estimated cost, and the expected benefit; rank by impact.
 
 ## prompt: suggest-refactor
-Suggest refactoring for {target}
+Suggest refactoring for {target}. For each, give `file:line`, the problem, and the concrete change; keep behavior unchanged.
 
 ## prompt: test
 Run the test command `{cmd}` and fix any failures.

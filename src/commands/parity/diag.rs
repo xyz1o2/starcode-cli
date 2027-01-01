@@ -1132,7 +1132,7 @@ pub(crate) fn detect_verifiers_more(root: &std::path::Path) -> Vec<Verifier> {
 }
 
 /// 把 `## Verification` 段落写进项目指令文件（存在则整段替换，否则追加）。
-/// 该文件会被 `load_project_context` 注入 system prompt，所以写进去就是真的生效。
+/// 该文件不会被自动加载：模型开工时从项目根目录自行读取，写进去才会生效。
 pub(crate) fn write_verification_section(
     path: &std::path::Path,
     section: &str,
@@ -1198,8 +1198,8 @@ pub async fn init_verifiers(mut ctx: CommandContext<'_>, args: &[String]) -> Com
                  `package.json` scripts, `pyproject.toml`/`requirements.txt`/`setup.py`, \
                  `go.mod`, a `Makefile` target list and `.pre-commit-config.yaml` — and for \
                  Python/pre-commit it also requires the tool to be on `PATH`.\n\n\
-                 Add the commands by hand to `STAR.md` under a `## Verification` heading; that \
-                 file is injected into the system prompt.\n",
+                 Add the commands by hand to `STAR.md` under a `## Verification` heading; the \
+                 model reads that file from the project root when it starts work.\n",
                 cwd.display()
             ),
         );
@@ -1217,8 +1217,9 @@ pub async fn init_verifiers(mut ctx: CommandContext<'_>, args: &[String]) -> Com
                 &mut ctx,
                 format!(
                     "## /init-verifiers — applied\n\n{} the `## Verification` section in `{}`.\n\n\
-                     ```markdown\n{}```\n\nThis file is loaded into the system prompt on the next \
-                     turn, so the commands above become part of the agent's instructions.\n",
+                     ```markdown\n{}```\n\nThis file is not auto-loaded; the model reads it from \
+                     the project root when it starts work, so the commands above become part of \
+                     the agent's instructions once read.\n",
                     if replaced { "Replaced" } else { "Added" },
                     path.display(),
                     section
@@ -1383,7 +1384,10 @@ pub(crate) async fn onboarding_project_steps(
         done: context_file.is_some(),
         title: "Describe the project",
         detail: match &context_file {
-            Some(p) => format!("`{}` is loaded into the system prompt", p.display()),
+            Some(p) => format!(
+                "`{}` is in the project root; the model reads it when it starts work",
+                p.display()
+            ),
             None => "no STAR.md / STARCODE.md / AGENTS.md in this tree".to_string(),
         },
         action: "/init",
@@ -1756,7 +1760,8 @@ pub(crate) async fn assistant_sources(ctx: &CommandContext<'_>, cwd: &std::path:
             .map(|t| t.chars().count())
             .unwrap_or(0);
         out.push_str(&format!(
-            "\n{} character(s) of project instructions are merged into the system prompt.\n",
+            "\n{} character(s) of project instructions are present in the project root; they are \
+             not auto-loaded — the model reads the files it needs.\n",
             merged
         ));
     }

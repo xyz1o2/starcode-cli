@@ -307,7 +307,7 @@ impl PromptBuilder {
     /// - **静态块**（带 cache_control）：身份 / 模式提示 / 安全策略 / reminders /
     ///   平台信息 / 工具目录 / Core Tool Usage Guides bundle——只在配置或外部
     ///   提示词内容不变时逐字节恒定；
-    /// - **准静态块**：项目指令（STAR.md）/ StarLens / 输出风格 / scope 策略 /
+    /// - **准静态块**：调用方显式传入的项目指令 / StarLens / 输出风格 / scope 策略 /
     ///   当日日期 / final override rules——可变，但有自己的缓存断点；变了只失效这一块，
     ///   静态前缀继续命中。
     ///
@@ -344,8 +344,9 @@ impl PromptBuilder {
         .0
     }
 
-    /// Return the automatic instruction mode chosen by the same override lookup
-    /// that builds the prompt. Tool execution must not rediscover a different mode.
+    /// 构建 system 消息；第二项保留为“是否启用目录级 scoped 指令”的开关位。
+    /// 项目约定文件已改为由模型自行读取，因此这里恒为 `false`（scoped 指令
+    /// 发现链路一并停用，避免再次出现硬编码自动加载）。
     pub(crate) fn build_cached_system_messages_with_instruction_mode(
         mode: PromptMode,
         today: &str,
@@ -358,9 +359,8 @@ impl PromptBuilder {
         output_style: Option<&str>,
     ) -> (Vec<crate::types::StarMessage>, bool) {
         let cwd_path = std::path::Path::new(cwd);
-        let automatic_instructions = project_context_override.is_none();
 
-        // SYSTEM.md 整体替换：命中就直接返回，连 git / 扩展包 / 项目指令都不用去读。
+        // SYSTEM.md 整体替换：命中就直接返回，连 git / 扩展包都不用去读。
         if let Some(replacement) =
             read_prompt_override(cwd_path, "STAR_SYSTEM_PROMPT_FILE", "SYSTEM.md")
         {
@@ -376,15 +376,11 @@ impl PromptBuilder {
         // 缓存条目，静态前缀不受影响。
         let mut semi_static_parts: Vec<String> = Vec::new();
 
+        // 项目约定文件不再由代码自动发现/注入：模型开工时先看项目根目录，
+        // 自行读取与任务相关的约定文件（STAR.md / STARCODE.md / AGENTS.md /
+        // CLAUDE.md 等）。仅保留调用方显式传入的覆盖，供测试与嵌入场景使用。
         if let Some(ctx) = project_context_override {
             semi_static_parts.push(format!("### Project Instructions\n\n{}", ctx));
-        } else if let Some(ctx) =
-            crate::utils::project_context::load_merged_project_context(std::path::Path::new(cwd))
-        {
-            semi_static_parts.push(format!(
-                "### Project Instructions (from STAR.md)\n\n{}",
-                ctx
-            ));
         }
 
         // StarLens 系统认知：开工前注入 overview（默认关，STAR_LENS_ENABLED 开启后生效）。
@@ -540,7 +536,7 @@ impl PromptBuilder {
         if let Some(dynamic_msg) = Self::finish_dynamic_message(cwd_path, dynamic_content) {
             msgs.push(dynamic_msg);
         }
-        (msgs, automatic_instructions)
+        (msgs, false)
     }
 
     /// 静态块：打 cache_control（缓存按钮），不追加用户覆盖。
@@ -941,7 +937,7 @@ mod tests {
     }
 
     #[test]
-    fn instruction_mode_follows_actual_prompt_override_selection() {
+    fn project_convention_files_are_not_auto_loaded() {
         struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
@@ -971,6 +967,10 @@ mod tests {
         std::env::remove_var("STAR_APPEND_SYSTEM_PROMPT_FILE");
         std::env::set_var("STAR_CONFIG_DIR", global.path());
         std::fs::create_dir(project.path().join(".star")).unwrap();
+        // 约定文件存在也不应被自动注入：模型开工时自行查看目录决定读哪些。
+        for name in ["STAR.md", "STARCODE.md", "AGENTS.md", "CLAUDE.md"] {
+            std::fs::write(project.path().join(name), format!("{name} rules")).unwrap();
+        }
         let cwd = project.path().to_string_lossy();
         let build = |override_context| {
             PromptBuilder::build_cached_system_messages_with_instruction_mode(
@@ -985,7 +985,26 @@ mod tests {
                 None,
             )
         };
-        assert!(build(None).1);
+        // 自动加载已停用：第二项恒为 false，且约定文件内容不出现在 system 消息里。
+        let (messages, automatic) = build(None);
+        assert!(!automatic);
+        let joined = messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for name in [
+            "STAR.md rules",
+            "STARCODE.md rules",
+            "AGENTS.md rules",
+            "CLAUDE.md rules",
+        ] {
+            assert!(
+                !joined.contains(name),
+                "约定文件 {name:?} 不应被自动注入 system prompt"
+            );
+        }
+        // 调用方显式传入的项目指令仍会进入准静态块。
         let (messages, automatic) = build(Some("explicit rules".into()));
         assert!(!automatic);
         assert!(messages.iter().any(|m| m
@@ -1001,7 +1020,9 @@ mod tests {
         assert_eq!(messages[0].content.as_deref(), Some("replacement prompt"));
         // An empty/unreadable candidate is not an active override.
         std::fs::write(system, " \n ").unwrap();
-        assert!(build(None).1);
+        let (messages, automatic) = build(None);
+        assert!(!automatic);
+        assert!(!messages.is_empty());
     }
 
     #[test]

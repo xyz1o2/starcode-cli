@@ -205,6 +205,12 @@ const WHITELISTED: &[&str] = &[
     "evidence",                      // 交接状态包字段名
     "background",                    // Agent 工具的可选入参
     "STAR_MAX_CONCURRENT_SUBAGENTS", // 后台子代理并发上限环境变量
+    "plan",                          // ExitPlanMode 的必填入参：待审批计划
+    "regex",                         // Grep 的可选入参：是否按正则处理 pattern
+    "subject",                       // TaskUpdate 的可选入参：重命名任务标题
+    "active_form",                   // TaskUpdate 的可选入参：进行中状态的展示文案
+    "add_blocks",                    // TaskUpdate 的可选入参：本任务完成后解锁的依赖
+    "add_blocked_by",                // TaskUpdate 的可选入参：阻塞本任务的依赖
 ];
 
 fn is_identifier(token: &str) -> bool {

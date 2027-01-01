@@ -17,9 +17,10 @@
 //! - Agent definitions become `.star/agents/<name>.md`, the format already
 //!   loaded by the custom subagent registry.
 //!
-//! Codex's project `AGENTS.md` is already read natively by StarCode, so it is
-//! reported instead of copied. Managed blocks are replaced by source, which
-//! makes repeated imports idempotent without touching hand-written text.
+//! Codex's project `AGENTS.md` is a convention file the model reads from the
+//! project root, so it is reported instead of copied. Managed blocks are
+//! replaced by source, which makes repeated imports idempotent without
+//! touching hand-written text.
 
 use crate::commands::execution::{CommandContext, CommandResult};
 use crate::core::mcp::{WindsurfMcpConfig, WindsurfMcpServer};
@@ -358,7 +359,7 @@ fn collect_codex(env: &ImportEnv, plan: &mut ImportPlan) {
     let project_agents = env.project_root.join("AGENTS.md");
     if project_agents.exists() {
         plan.warnings.push(
-            "Codex project `AGENTS.md` is already read natively by StarCode; left in place."
+            "Codex project `AGENTS.md` is a convention file the model reads from the project root; left in place."
                 .to_string(),
         );
     }
@@ -2031,7 +2032,7 @@ TOKEN = "secret-value"
         assert!(plan
             .warnings
             .iter()
-            .any(|warning| warning.contains("already read natively")));
+            .any(|warning| warning.contains("the model reads from the project root")));
 
         let mut options = options(&[ImportSource::Codex]);
         options.yes = true;

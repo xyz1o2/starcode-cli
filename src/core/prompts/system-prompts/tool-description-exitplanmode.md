@@ -7,6 +7,8 @@ Present the finished plan for user approval. If approved, exit Plan Mode and see
 **Use for**: requesting approval to transition from planning to execution.
 **NOT for**: when no plan exists, or retrying a plan the user declined.
 
+**Params**: `plan` (required; concise markdown plan the user will approve)
+
 **Rules**:
 - Call while Plan Mode is active. The tool requests approval; do not claim approval before the user responds.
 - Treat task creation as preparation, not proof that any plan step was executed.

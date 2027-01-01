@@ -232,8 +232,8 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 | 项 | 现状 | 位置 |
 |---|---|---|
-| 项目记忆读取 | 读根目录 `STAR.md` / `STARCODE.md` / `AGENTS.md`（不再读 `CLAUDE.md`） | ✅ `utils/project_context.rs:21` |
-| 多级记忆合并 | 从文件系统根到 CWD 拼接，带上限与指纹缓存 | ✅ `utils/project_context.rs` |
+| 项目约定文件读取 | **不自动加载**：模型开工时先查看项目根目录，自行读取与任务相关的约定文件（`STAR.md` / `STARCODE.md` / `AGENTS.md` / `CLAUDE.md` 等）；`PromptBuilder` 不再调用自动合并路径，显式 override 仍进入准静态块 | ✅ `agent/prompt_builder.rs` |
+| 多级记忆合并 | 从文件系统根到 CWD 拼接，带上限与指纹缓存；仅 `/init`、`/doctor`、诊断等显式工具使用 | ✅ `utils/project_context.rs` |
 | `/init` 语义 | 已有 `AGENTS.md` 时改进它而非新建遮蔽文件 | ✅ `commands/init.rs:42` |
 | Anthropic 协议 | `anthropic-version: 2023-06-01`、thinking budget/effort、prompt caching | ✅ `llm/mod.rs:69`、`llm/thinking.rs` |
 | provider 环境变量 | `ANTHROPIC_API_KEY` / `BASE_URL` / `MODEL` 是解析的一层，带 `SourceRef` | ✅ `core/config/provider_resolution.rs:13-18` |
@@ -263,11 +263,13 @@ frontmatter 字段：`name` `description` `tools` `disallowedTools` `model` `per
 
 **2026-12-21 更新**：StarCode 不再读取 `CLAUDE.md`、`.claude/CLAUDE.md`、`CLAUDE.local.md`、`~/.claude/CLAUDE.md`。当前候选与拼接顺序为 `STAR.md → STARCODE.md → AGENTS.md → .star/STAR.md`（`AGENTS.override.md` 单目录独占）；`AGENTS.md` 不再受 `CLAUDE.md` 存在与否门控，始终纳入。
 
+**2027-01-01 更新：不再自动加载。** `PromptBuilder` 不再调用 `load_merged_project_context` 自动发现或注入 `STAR.md` / `STARCODE.md` / `AGENTS.md` / `CLAUDE.md` 等约定文件：`build_cached_system_messages_with_instruction_mode` 的第二项恒为 `false`，`configure_scoped_instructions` 因此停用生产环境的 scoped 自动投递。系统提示词的 `## Project conventions` 段正向要求模型开工时先查看项目根目录、自行读取与任务相关的约定文件。调用方显式传入的 `project_context_override` 仍进入准静态块（仅供测试与嵌入场景）。`src/utils/project_context.rs` 与 `project_context_scoped.rs` 的查找/合并函数保留，供 `/init`、`/doctor`、`/parity diag` 等显式工具使用。
+
 同时修掉两个与代码相反的注释：`collect_context_files` 原注释写「返回的 Vec 从高到低排列」而循环实为 CWD 优先；`load_and_merge_context_files` 原注释写「后面的级别（更靠近 CWD）优先级更高」而实际后面的更远。这两条注释本身就是该 bug 的成因。
 
-**目录指令与条件规则。** `src/utils/project_context_scoped.rs:45` 沿目标的祖先目录逐层收集指令，复用 `src/utils/project_context.rs:177` 的固定文件名清单和 `@import` 展开逻辑。该路径尚未按 `.claude/rules/**/*.md` 的 `paths:` 匹配文件，也未应用 `claudeMdExcludes`。
+**目录指令与条件规则。** `src/utils/project_context_scoped.rs:45` 沿目标的祖先目录逐层收集指令，复用 `src/utils/project_context.rs:177` 的固定文件名清单和 `@import` 展开逻辑。该路径尚未按 `.claude/rules/**/*.md` 的 `paths:` 匹配文件，也未应用 `claudeMdExcludes`。自 2027-01-01 起该自动投递链路随 `automatic_instructions=false` 停用，仅保留函数供显式工具调用。
 
-**项目指令预算。** 默认上限为 8000，可由 `STAR_PROJECT_CONTEXT_MAX_CHARS` 调整。多文件合并按根目录到工作目录的顺序处理。`src/utils/project_context.rs:529-561` 用 `str::len()` 按 UTF-8 字节累计，却用 `char_indices().nth(remaining)` 按字符切片。3000 个常用汉字约占 9000 字节，单段即可进入超限分支。即使该段能完整保留，循环也会退出，后续更靠近工作目录的指令可能全部丢失。
+**项目指令预算。** 默认上限为 8000，可由 `STAR_PROJECT_CONTEXT_MAX_CHARS` 调整；现仅作用于 `/init`、`/doctor`、诊断等显式工具的合并读取。多文件合并按根目录到工作目录的顺序处理。`src/utils/project_context.rs:529-561` 用 `str::len()` 按 UTF-8 字节累计，却用 `char_indices().nth(remaining)` 按字符切片。3000 个常用汉字约占 9000 字节，单段即可进入超限分支。即使该段能完整保留，循环也会退出，后续更靠近工作目录的指令可能全部丢失。
 
 超限且剩余预算大于 100 时会附加截断提示。剩余预算不超过 100 时直接退出，没有提示。修复时应统一字符计量，计入来源标签和分隔符，明确告知被截断或跳过的来源。回归用例应覆盖中英文混排、多个来源、导入展开，以及剩余 100 和 101 的边界。
 

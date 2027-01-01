@@ -23,7 +23,7 @@
 - **丰富工具链** —— 文件读写与精确编辑、Notebook、Shell 与后台任务、ripgrep 搜索、AST 感知的代码库搜索、项目/仓库地图、Git 洞察、子 Agent、待办与任务管理、工作流、定时任务、git worktree、MCP 服务器。
 - **权限系统** —— 默认 `auto` 档位用本地护栏加独立 AI 安全分类器裁决；`default`、`acceptEdits`、`plan`、`bypassPermissions`、`dontAsk` 提供更细粒度控制。
 - **子 Agent** —— 支持 Explore 等子 Agent。
-- **项目上下文** —— 自动读取并合并项目及上层目录中的 `STAR.md` / `STARCODE.md` / `CLAUDE.md` / `AGENTS.md`，支持 `@path` 导入。
+- **项目约定** —— 模型开工时先查看项目根目录，自行读取与任务相关的约定文件（`STAR.md`、`STARCODE.md`、`AGENTS.md`、`CLAUDE.md`、README、构建/测试配置）；约定文件不会被自动加载或注入。
 - **会话管理** —— 保存、恢复和管理对话历史。
 - **国际化** —— 支持中文和英文界面显示。
 - **跨平台** —— Linux、macOS、Windows。

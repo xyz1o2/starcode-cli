@@ -8,14 +8,7 @@ Execute shell command in persistent bash session.
 **Use for**: project-selected tests, compilation/builds, lint/format checks, package install, git ops, system commands.
 **NOT for**: file read/edit/write/search — use `Read`/`Edit`/`Write`/`Grep`/`Glob`.
 
-IMPORTANT: Use dedicated tools instead of `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`, unless explicitly instructed or a dedicated tool cannot accomplish the task:
-
-  - File search: Use Glob (NOT find); directory listing: Use LS (NOT ls)
-  - Content search: Use Grep (NOT grep or rg)
-  - Read files: Use Read (NOT cat/head/tail)
-  - Edit files: Use Edit (NOT sed/awk)
-  - Write files: Use Write (NOT echo >/cat <<EOF)
-  - Communication: Output text directly (NOT echo/printf)
+IMPORTANT: Use dedicated tools instead of `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo`, unless explicitly instructed or a dedicated tool cannot accomplish the task. The routing table in TOOL GUIDANCE lists which tool owns each job (file search `Glob`, listing `LS`, content search `Grep`, read `Read`, edit `Edit`, write `Write`); output text directly instead of echo/printf.
 
 # Project verification
 - Read project instructions and build/test/lint configuration before selecting commands; choose checks for the changed scope, available toolchain, and user constraints. Do not assume a language or a default checker.
@@ -26,7 +19,7 @@ IMPORTANT: Use dedicated tools instead of `find`, `grep`, `cat`, `head`, `tail`,
 # Instructions
 - If your command will create new directories or files, first use `LS` to verify the parent directory exists and is the correct location.
 - Always quote file paths that contain spaces with double quotes in your command (e.g., cd "path with spaces/file.txt")
-- Working directory and shell environment: On Unix, Bash runs `bash` with a session snapshot of your shell aliases, functions and PATH (aliases and custom functions work). A foreground `cd` updates the session working directory for later Bash calls (reset to project root if it leaves the project). Plain `export VAR=...` does NOT persist to the next Bash call — chain dependent commands with `&&` or use SessionStart hooks writing `$STAR_ENV_FILE` for persistent environment variables. Prefer `dir_path` or absolute paths for one-off work in another directory.
+- Working directory and shell environment: On Unix, the shell runs with a session snapshot of your shell aliases, functions and PATH (aliases and custom functions work). A foreground `cd` updates the session working directory for later Bash calls (reset to project root if it leaves the project). Plain `export VAR=...` does NOT persist to the next Bash call — chain dependent commands with `&&` or use SessionStart hooks writing `$STAR_ENV_FILE` for persistent environment variables. Prefer `dir_path` or absolute paths for one-off work in another directory.
 - Commands can be run in the background when the Bash schema exposes background execution; use `BashTaskOutput` with the returned task ID to inspect the result. A timeout may also move a running command to the background. Do not confuse Bash task IDs with agent task IDs.
 - When issuing multiple commands:
   - If the commands are independent and can run in parallel, make multiple Bash tool calls in a single message.

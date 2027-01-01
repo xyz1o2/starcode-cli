@@ -23,7 +23,7 @@ A terminal TUI conversational AI coding assistant — written in 100% Rust, buil
 - **Rich Toolchain** — File read/write and precise editing, Notebook, shell and background tasks, ripgrep search, AST-aware codebase search, project/repo maps, Git insights, subagents, todos and task management, workflows, scheduled tasks, git worktrees, and MCP servers.
 - **Permissions** — The default `auto` mode combines local guardrails with an independent AI safety classifier; `default`, `acceptEdits`, `plan`, `bypassPermissions`, and `dontAsk` provide finer-grained control.
 - **Subagents** — Supports Explore and other subagents.
-- **Project Context** — Automatically reads and merges `STAR.md` / `STARCODE.md` / `CLAUDE.md` / `AGENTS.md` from your project and parent directories, with `@path` imports.
+- **Project Conventions** — The model inspects the project root and reads the convention files relevant to the task (`STAR.md`, `STARCODE.md`, `AGENTS.md`, `CLAUDE.md`, README, build/test configuration); no convention file is auto-loaded or injected.
 - **Session Management** — Save, resume, and manage conversation history.
 - **Internationalization** — Chinese and English UI display.
 - **Cross-Platform** — Linux, macOS, and Windows.

@@ -41,7 +41,8 @@ impl ContextFinder {
         let mut contexts = Vec::new();
 
         // 1. Workspace-scoped contexts live under .star/context. Root-level
-        // instruction files like CLAUDE.md are loaded directly by PromptBuilder.
+        // convention files (STAR.md, AGENTS.md, ...) are not loaded here;
+        // the model reads them from the project root itself.
         let project_star_context = crate::core::utils::paths::star_path(&project_root, "context");
         if project_star_context.exists() {
             let star_contexts = self.find_workspace_contexts(

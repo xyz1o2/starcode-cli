@@ -9,15 +9,15 @@ Reads a file from the local filesystem. You can access any file directly by usin
 **NOT for**: `cat`/`head`/`tail` via bash — this tool is optimized for the task.
 
 **Key params** (`Read`):
-- `file_path`: absolute path (required for a single file)
+- `file_path`: path to one file (relative paths resolve against the working directory)
 - `file_paths`: list of paths — batch reading, replaces `file_path`
-- `offset`: 0-based start line (requires `limit`)
+- `offset`: 0-based start line
 - `limit`: max lines to read
 
 For several known small text files that need the same reading options, use `ReadManyFiles` with `file_paths`. Keep `Read` for large files, targeted ranges, images and PDFs.
 
 **Rules**:
-- Paths must be absolute, not relative
+- Relative paths resolve against the agent working directory
 - Without `limit`, reads from the beginning (or `offset`) within the default output budget; the response indicates any truncation
 - Results are returned using cat -n format, with line numbers starting at 1
 - Handles images (PNG, JPG, GIF, WEBP, SVG, BMP) and PDFs as well as text

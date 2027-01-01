@@ -9,7 +9,7 @@ A powerful search tool built on ripgrep.
 **NOT for**: `grep`/`rg` via bash — this tool handles permissions and access.
 
 **Key params**:
-- `pattern` (alias `query`): the search string. Literal by default; set `regex: true` to treat it as a regular expression.
+- `pattern` (alias `query`): the search string. Treated as a regular expression by default; set `regex: false` for a literal match.
 - `path` (alias `dir_path`): file or directory to search. A file path searches only that file; a directory path searches recursively.
 - `output_mode`: `content` (matching lines, default) | `files_with_matches` (unique paths only) | `count` (matches per file)
 - `search_type`: `text` (file contents, default) | `files` (file names) | `both`. A query starting with `@` means "find files by name".
@@ -25,14 +25,11 @@ A powerful search tool built on ripgrep.
 - ALWAYS use Grep for **exact** content search — you know the literal string, symbol or regex.
   NEVER invoke `grep` or `rg` as a Bash command; this tool handles permissions and access.
 - Obtain the pattern from the user's request or inspected code. For project analysis with no known symbol or literal, discover files and read the documentation, manifest, and entry points first. Use real paths and symbols in tool arguments.
-- When you only know the rough domain words (not the literal token) and want the top-ranked
-  regions across many files rather than every match, that is `CodebaseSearch` — it is the
-  better first pass in exactly that case. The difference is ranking, not correctness: either
-  tool will do.
+- When you only know the rough domain words (not the literal token) and want the top-ranked regions across many files rather than every match, that is `CodebaseSearch` — it is the better first pass in exactly that case. The difference is ranking, not correctness: either tool will do.
 - Supports full regex syntax (e.g., `log.*Error`, `function\s+\w+`). Patterns match within a single line.
-- Unbalanced parentheses are repaired automatically: they are escaped and retried as literals. This matters because a literal `(` written as `\(` loses its backslash inside JSON. To search for a string exactly, pass `regex: false`.
+- Unbalanced parentheses are repaired automatically: they are escaped and retried as literals. This matters because a literal `(` written as `\(` loses its backslash inside JSON.
 - Dotfiles are searched by default (`.github/workflows/`, `.env.example` are reachable); `.git`, `.svn`, `.hg`, `.bzr`, `.jj` and `.sl` are always skipped, as is anything ignored by `.gitignore`, `.starignore`, `.ignore`/`.rgignore` or `~/.star/ignore`.
 - Use `exclude_pattern` to leave out tests or generated code — nothing is filtered out on your behalf.
-- After match at file:line, use `Read(offset=line-10, limit=60)` — don't read whole file
+- After a match at file:line, use `Read(offset=line-11, limit=60)` — don't read whole file
 - Parallel search: batch multiple candidate patterns in one response
 - For open-ended searches requiring multiple rounds, use the Agent tool instead
