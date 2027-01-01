@@ -1031,12 +1031,16 @@ pub async fn enqueue_user_input(
 
         let ctx = crate::commands::execution::CommandContext { state, agent_tx };
 
-        match crate::commands::handle_command(&command_name, args_vec, ctx).await {
+        match crate::commands::handle_command_detailed(&command_name, args_vec, ctx).await {
             Ok(_) => return Ok(()),
-            Err(e) => {
+            Err(failure) if failure.card_rendered => {
+                // 失败卡片已经呈现了原因与下一步，不能再追加重复的 "Command Error:" 条目。
+                return Ok(());
+            }
+            Err(failure) => {
                 state.chat_history.push(ChatEntry {
                     is_streaming: Some(false),
-                    ..ChatEntry::assistant(format!("Command Error: {}", e))
+                    ..ChatEntry::assistant(format!("Command Error: {}", failure.message))
                 });
                 return Ok(());
             }
@@ -1294,6 +1298,95 @@ pub async fn enqueue_user_input(
         return Err("Agent worker channel closed".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod command_error_tests {
+    use crate::ui::state::ChatState;
+
+    /// 回归：失败的斜杠命令由错误卡片呈现，输入总入口不再追加重复的
+    /// "Command Error:" 条目；对话条目计数只算用户那条命令。
+    #[tokio::test]
+    async fn failed_slash_command_keeps_only_the_error_card() {
+        let _project = crate::ui::test_support::TestProject::new();
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.draft_path = None;
+        state.current_model = "test-model".into();
+        state.command_history.push_front("/zzunknowncommand".into());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        super::enqueue_user_message(&mut state, "/zzunknowncommand".into(), &tx)
+            .await
+            .expect("submit unknown command");
+
+        assert!(
+            rx.try_recv().is_err(),
+            "unknown command must not reach the agent"
+        );
+        let error_cards = state
+            .chat_history
+            .iter()
+            .filter(|entry| {
+                crate::ui::components::command_feedback::is_command_card(entry)
+                    && entry.status == Some(crate::types::EntryStatus::Error)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(error_cards.len(), 1, "{:?}", state.chat_history);
+        assert!(error_cards[0]
+            .content
+            .contains("Unknown command: /zzunknowncommand"));
+        assert!(
+            state
+                .chat_history
+                .iter()
+                .all(|entry| !entry.content.starts_with("Command Error:")),
+            "{:?}",
+            state.chat_history
+        );
+        assert_eq!(
+            crate::ui::components::command_feedback::conversation_entry_count(&state),
+            1,
+            "只有用户那条命令算对话条目"
+        );
+    }
+
+    /// 成功命令不受影响：不出现 Command Error 条目，卡片为成功态。
+    #[tokio::test]
+    async fn successful_slash_command_has_no_command_error_entry() {
+        let mut state = ChatState::test_fixture();
+        state.chat_history.clear();
+        state.draft_path = None;
+        state.current_model = "test-model".into();
+        state.command_history.push_front("/about".into());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        super::enqueue_user_message(&mut state, "/about".into(), &tx)
+            .await
+            .expect("submit about command");
+
+        assert!(rx.try_recv().is_err(), "/about stays local");
+        assert!(
+            state
+                .chat_history
+                .iter()
+                .all(|entry| !entry.content.starts_with("Command Error:")),
+            "{:?}",
+            state.chat_history
+        );
+        let card = state
+            .chat_history
+            .iter()
+            .rev()
+            .find(|entry| crate::ui::components::command_feedback::is_command_card(entry))
+            .expect("success card");
+        assert_eq!(card.status, Some(crate::types::EntryStatus::Success));
+        // 用户命令 + `/about` 的正常输出，卡片不计入对话条目。
+        assert_eq!(
+            crate::ui::components::command_feedback::conversation_entry_count(&state),
+            2
+        );
+    }
 }
 
 #[cfg(test)]

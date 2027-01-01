@@ -22,21 +22,6 @@ pub(crate) fn render_non_tool_entry_blocks(
     let is_streaming_now = entry.is_streaming == Some(true);
     let cancelling = state.cancelling_since.is_some();
 
-    if entry.entry_type == ChatEntryType::Assistant
-        && entry.content.trim_start().starts_with("Command Error:")
-        && entry_idx.checked_sub(1).is_some_and(|previous_idx| {
-            state
-                .chat_history
-                .get(previous_idx)
-                .is_some_and(|previous| {
-                    crate::ui::components::command_feedback::is_command_card(previous)
-                        && previous.status == Some(crate::types::EntryStatus::Error)
-                })
-        })
-    {
-        return blocks;
-    }
-
     match entry.entry_type {
         ChatEntryType::Assistant if entry.is_welcome => {
             // 欢迎抬头走专用渲染：左侧标记 + 右侧信息，从 state 现算，
