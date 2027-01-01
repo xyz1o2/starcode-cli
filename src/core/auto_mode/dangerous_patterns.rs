@@ -25,23 +25,45 @@ pub static CATASTROPHIC_BASH_PATTERNS: &[&str] = &[
     ":(){:|:&};:",
 ];
 
-/// 危险权限规则模式
-pub static DANGEROUS_PERMISSION_PATTERNS: &[&str] = &[
-    "Bash(python:*)",
-    "Bash(python3:*)",
-    "Bash(node:*)",
-    "Bash(ruby:*)",
-    "Bash(perl:*)",
-    "Bash(php:*)",
-    "Bash(bash:*)",
-    "Bash(sh:*)",
-    "Bash(zsh:*)",
+/// 可执行任意代码的解释器 / shell（Auto 模式下不得被 allow 规则整体放行）。
+///
+/// 这是"危险执行器"名单，与 `src/agent/sensitive_paths.rs` 的
+/// `SHELL_INTERPRETERS` 语义不同：后者用于递归解析 `bash -c` 的子命令，
+/// 只认 shell 语法解释器；这里还包括 python/node/ruby/perl/php 等。
+pub const DANGEROUS_CODE_EXECUTABLES: &[&str] = &[
+    // shell
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "mksh",
+    // 通用脚本解释器
+    "python", "python3", "node", "ruby", "perl", "php",
+];
+
+/// 非解释器类的危险权限规则（由手写清单补充到生成结果里）。
+const DANGEROUS_EXTRA_PERMISSION_PATTERNS: &[&str] = &[
     "Bash(sudo:*)",
     "Bash(eval:*)",
     "Bash(exec:*)",
     "Agent(*)",
     "PowerShell(node:*)",
 ];
+
+/// 危险权限规则模式
+///
+/// 由 [`DANGEROUS_CODE_EXECUTABLES`] 生成（每个可执行器一条 `Bash(<exe>:*)`），
+/// 再补上 [`DANGEROUS_EXTRA_PERMISSION_PATTERNS`] —— 名单只有一个真相源，
+/// 新增解释器不会漏掉危险 allow 剥离。
+pub static DANGEROUS_PERMISSION_PATTERNS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| {
+        let mut patterns: Vec<String> = DANGEROUS_CODE_EXECUTABLES
+            .iter()
+            .map(|executable| format!("Bash({executable}:*)"))
+            .collect();
+        patterns.extend(
+            DANGEROUS_EXTRA_PERMISSION_PATTERNS
+                .iter()
+                .map(|pattern| (*pattern).to_string()),
+        );
+        patterns
+    });
 
 /// 系统路径前缀
 static SYSTEM_PATHS: &[&str] = &[
@@ -107,10 +129,9 @@ fn pipes_download_into_shell(cmd_lower: &str) -> bool {
             None => return false,
         }
     }
-    matches!(
-        first,
-        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "python" | "python3"
-    )
+    DANGEROUS_CODE_EXECUTABLES
+        .iter()
+        .any(|executable| executable.eq_ignore_ascii_case(first))
 }
 
 /// 检查路径是否为系统路径
@@ -127,7 +148,7 @@ pub fn is_system_path(path: &str) -> bool {
 pub fn is_dangerous_permission(rule: &str) -> bool {
     DANGEROUS_PERMISSION_PATTERNS
         .iter()
-        .any(|pattern| rule_matches_pattern(rule, pattern))
+        .any(|pattern| rule_matches_pattern(rule, pattern.as_str()))
 }
 
 /// 简单的通配符匹配
@@ -206,5 +227,32 @@ mod tests {
         assert!(is_dangerous_permission("agent(*)"));
         assert!(!is_dangerous_permission("Bash(ls:*)"));
         assert!(!is_dangerous_permission("Read(*)"));
+    }
+
+    /// 每一种危险解释器都必须被 Auto 模式的 allow 剥离逻辑识别。
+    #[test]
+    fn every_dangerous_executable_has_a_bash_allow_pattern() {
+        for executable in DANGEROUS_CODE_EXECUTABLES {
+            let rule = format!("Bash({executable}:*)");
+            assert!(
+                is_dangerous_permission(&rule),
+                "{rule} must be stripped in Auto mode"
+            );
+            assert!(
+                DANGEROUS_PERMISSION_PATTERNS.contains(&rule),
+                "{rule} missing from DANGEROUS_PERMISSION_PATTERNS"
+            );
+        }
+    }
+
+    /// 新增的 shell 必须与既有 sh/bash 一样被剥离。
+    #[test]
+    fn fish_dash_ksh_ash_mksh_are_stripped_like_sh_and_bash() {
+        let rules: Vec<String> = ["sh", "bash", "zsh", "fish", "dash", "ksh", "ash", "mksh"]
+            .iter()
+            .map(|name| format!("Bash({name}:*)"))
+            .collect();
+        let stripped = get_dangerous_rules_to_strip(&rules);
+        assert_eq!(stripped, rules, "every shell interpreter must be stripped");
     }
 }

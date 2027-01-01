@@ -188,20 +188,60 @@ fn infer_provider(
             return LlmProvider::Custom(PROVIDER_NAME_OPENAI_COMPATIBLE.to_string());
         }
     }
-    let url = base_url.to_ascii_lowercase();
+
+    // 内建 provider id 是显式归属：协议与官方环境变量都由它决定，
+    // 不再让模型名关键词覆盖（例如内建 `openai` 上跑 `deepseek-*` 蒸馏模型）。
+    if let Some(pid) = provider_id {
+        if let Some(id) = prov::normalize_provider_id(pid) {
+            return match id.as_str() {
+                "anthropic" => LlmProvider::Anthropic,
+                "openai" => LlmProvider::OpenAi,
+                "deepseek" => LlmProvider::DeepSeek,
+                "minimax" => LlmProvider::MiniMax,
+                "xiaomi" | "xiaomi-cn" | "xiaomi-sgp" | "xiaomi-ams" => LlmProvider::Xiaomi,
+                _ => LlmProvider::Custom(PROVIDER_NAME_OPENAI_COMPATIBLE.to_string()),
+            };
+        }
+    }
+
+    let url = base_url.trim().to_ascii_lowercase();
     let model = model_name.to_ascii_lowercase();
-    if url.contains("anthropic") {
-        LlmProvider::Anthropic
-    } else if url.contains("deepseek") || model.contains("deepseek") {
-        LlmProvider::DeepSeek
-    } else if url.contains("minimax") || model.contains("minimax") {
-        LlmProvider::MiniMax
-    } else if url.contains("xiaomimimo") || model.contains("mimo") || model.contains("milm") {
-        LlmProvider::Xiaomi
-    } else if url.contains("openai.com") {
-        LlmProvider::OpenAi
+    // 「显式配置的 base_url」= 非空且不是占位符。有端点时协议由端点决定
+    // （官方端点认协议，其余走兼容客户端保留该端点）；端点缺失时模型名推断
+    // 才是旧配置的兜底。
+    let explicit_endpoint =
+        !url.is_empty() && url != prov::PLACEHOLDER_BASE_URL.to_ascii_lowercase();
+
+    if explicit_endpoint {
+        // 官方端点：按 URL 认协议（显式 base_url 优先于模型名）。
+        if url.contains("anthropic") {
+            LlmProvider::Anthropic
+        } else if url.contains("deepseek") {
+            LlmProvider::DeepSeek
+        } else if url.contains("minimax") {
+            LlmProvider::MiniMax
+        } else if url.contains("xiaomimimo") {
+            LlmProvider::Xiaomi
+        } else if url.contains("openai.com") {
+            LlmProvider::OpenAi
+        } else {
+            // 自定义 / 未知端点：保留 base_url 走通用兼容客户端。
+            // 不能再按模型名（如 `deepseek-*`）推断成官方 SDK —— 那会丢掉
+            // base_url，还会让 provider_env_id 指向 DEEPSEEK_API_KEY，
+            // 把错误来源的凭证发给自定义端点。
+            LlmProvider::Custom(PROVIDER_NAME_OPENAI_COMPATIBLE.to_string())
+        }
     } else {
-        LlmProvider::Custom(PROVIDER_NAME_OPENAI_COMPATIBLE.to_string())
+        // 旧配置兜底：端点缺失（空 / 占位符）时，模型名关键词是唯一线索。
+        if model.contains("deepseek") {
+            LlmProvider::DeepSeek
+        } else if model.contains("minimax") {
+            LlmProvider::MiniMax
+        } else if model.contains("mimo") || model.contains("milm") {
+            LlmProvider::Xiaomi
+        } else {
+            LlmProvider::Custom(PROVIDER_NAME_OPENAI_COMPATIBLE.to_string())
+        }
     }
 }
 
@@ -2360,6 +2400,83 @@ mod tests {
             ),
             LlmProvider::Custom("anthropic-compatible".to_string())
         );
+    }
+
+    /// 显式配置的自定义 base_url 优先于模型名关键词：模型名含 deepseek 也不能
+    /// 被推断成官方 DeepSeek SDK，否则会丢掉 base_url 并改读 DEEPSEEK_API_KEY。
+    #[test]
+    fn custom_base_url_with_deepseek_model_keeps_compatible_protocol() {
+        use crate::llm::LlmProvider;
+        let custom_url = "https://gw.example.com/v1";
+        for model in ["deepseek-chat", "deepseek-r1", "my-deepseek-proxy-model"] {
+            let provider = infer_provider(model, custom_url, false, None);
+            assert_eq!(
+                provider,
+                LlmProvider::Custom("openai-compatible".to_string()),
+                "model {model} on a custom endpoint must stay on the configured gateway"
+            );
+            assert_eq!(
+                provider_env_id(&provider, custom_url, None),
+                None,
+                "custom endpoint must not bind provider env vars (DEEPSEEK_API_KEY etc.)"
+            );
+        }
+        // 缺少 type 的旧自定义 provider（provider_id 未注册、base_url 显式）同样保持兼容协议。
+        let provider = infer_provider("deepseek-chat", custom_url, false, Some("legacy-gateway"));
+        assert_eq!(
+            provider,
+            LlmProvider::Custom("openai-compatible".to_string())
+        );
+        assert_eq!(
+            provider_env_id(&provider, custom_url, Some("legacy-gateway")),
+            None
+        );
+    }
+
+    /// 内建 provider id 是显式归属，模型名关键词不能把它改成别家 SDK。
+    #[test]
+    fn builtin_provider_id_wins_over_model_name_keywords() {
+        use crate::llm::LlmProvider;
+        assert_eq!(
+            infer_provider(
+                "deepseek-r1-distill-qwen",
+                "https://api.openai.com/v1",
+                false,
+                Some("openai")
+            ),
+            LlmProvider::OpenAi
+        );
+        assert_eq!(
+            infer_provider(
+                "claude-sonnet-4-5",
+                "https://api.groq.com/openai/v1",
+                false,
+                Some("groq")
+            ),
+            LlmProvider::Custom("openai-compatible".to_string())
+        );
+    }
+
+    /// 回归：自定义 base_url + 模型名含 deepseek 时，即便 shell 里导出了
+    /// DEEPSEEK_API_KEY，也不能改用那把凭证。
+    #[test]
+    fn custom_endpoint_deepseek_model_does_not_use_deepseek_env_key() {
+        // guard 先摘掉真实环境变量，drop 时恢复；测试自己注入 DEEPSEEK_API_KEY。
+        let _env =
+            crate::core::config::providers::ScopedApiKeyEnvRemoval::new(&["deepseek".to_string()]);
+        std::env::set_var("DEEPSEEK_API_KEY", "sk-wrong-deepseek-env");
+        let client = StarClient::new(
+            "sk-my-gateway-key",
+            Some("deepseek-chat".to_string()),
+            Some("https://gw.example.com/v1".to_string()),
+            None,
+            Some("legacy-gateway".to_string()),
+        );
+        std::env::remove_var("DEEPSEEK_API_KEY");
+
+        assert_eq!(client.api_key, "sk-my-gateway-key");
+        assert_eq!(client.provider_env_id, None);
+        assert_eq!(client.api_key_source.as_deref(), Some("configured"));
     }
 
     #[test]

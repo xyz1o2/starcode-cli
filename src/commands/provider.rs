@@ -85,8 +85,7 @@ fn resolve_provider_command_id(input: &str, config: &StoredProviderConfig) -> St
 }
 
 fn user_settings_path_hint() -> String {
-    crate::core::config::storage::Storage::global_star_dir()
-        .join("user-settings.json")
+    crate::core::config::storage::Storage::global_user_settings_path()
         .display()
         .to_string()
 }

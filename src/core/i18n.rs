@@ -493,6 +493,9 @@ mod tests {
         "commands/evolve.rs",
         "commands/evolve/args.rs",
         "commands/evolve/render.rs",
+        // `command_description` 走 `t1(cmd.description_key)`：key 真身
+        // 写在 `ALL_COMMANDS` 的 `description_key` 字段上。
+        "commands/system.rs",
     ];
 
     /// `t1(...)` 调用点的单遍词法扫描器。

@@ -4,6 +4,16 @@ use std::env;
 use std::path::PathBuf;
 
 pub const OAUTH_FILE: &str = "oauth_creds.json";
+/// 全局用户设置文件名：`~/.star/user-settings.json`（provider 列表、API key、模型缓存）。
+///
+/// 与 [`SETTINGS_FILE`] 分工：这里只存 settings 语义（permissions / hooks），
+/// `user-settings.json` 存 provider / 凭据 / 默认模型，由 `SettingsManager` 与
+/// `ProviderStore` 共用。两者键集不重叠，见 [`Storage::global_settings_path`]。
+pub const USER_SETTINGS_FILE: &str = "user-settings.json";
+/// 全局 / 项目设置文件名：`settings.json`（permissions / hooks）。
+pub const SETTINGS_FILE: &str = "settings.json";
+/// 项目本地覆盖文件名：`.star/settings.local.json`（个人覆盖，gitignored）。
+pub const SETTINGS_LOCAL_FILE: &str = "settings.local.json";
 const TMP_DIR_NAME: &str = "tmp";
 const BIN_DIR_NAME: &str = "bin";
 
@@ -91,7 +101,15 @@ impl Storage {
     /// 曾经这个函数没有任何调用方，`settings_rules` 内联拼了一遍同样的路径字符串 ——
     /// 那是真正会腐烂的地方。现在两边都走这里。
     pub fn global_settings_path() -> PathBuf {
-        Self::global_star_dir().join("settings.json")
+        Self::global_star_dir().join(SETTINGS_FILE)
+    }
+
+    /// 全局用户设置文件：`~/.star/user-settings.json`（遵循 `STAR_CONFIG_DIR`）。
+    ///
+    /// provider 列表、API key、默认模型都在这里，`ProviderStore` 与
+    /// `SettingsManager` 读写同一份文件。调用方不要再手写 `.join("user-settings.json")`。
+    pub fn global_user_settings_path() -> PathBuf {
+        Self::global_star_dir().join(USER_SETTINGS_FILE)
     }
 
     pub fn installation_id_path() -> PathBuf {
@@ -208,7 +226,12 @@ impl Storage {
     }
 
     pub fn workspace_settings_path(&self) -> PathBuf {
-        self.star_dir().join("settings.json")
+        self.star_dir().join(SETTINGS_FILE)
+    }
+
+    /// 项目本地个人覆盖文件：`<project>/.star/settings.local.json`。
+    pub fn local_settings_path(&self) -> PathBuf {
+        self.star_dir().join(SETTINGS_LOCAL_FILE)
     }
 
     pub fn project_mcp_config_path(&self) -> PathBuf {
@@ -417,6 +440,33 @@ mod tests {
         assert_eq!(
             path.parent().map(|p| p.to_path_buf()),
             Some(sessions_dir.join("sess-1"))
+        );
+    }
+
+    /// `global_user_settings_path` / `local_settings_path` 与常量一致，
+    /// 且 global 层遵循 `STAR_CONFIG_DIR`（与 `global_star_dir` 同源）。
+    #[test]
+    fn user_settings_and_local_settings_paths_use_shared_constants() {
+        assert_eq!(
+            Storage::global_user_settings_path(),
+            Storage::global_star_dir().join(USER_SETTINGS_FILE)
+        );
+        assert_eq!(
+            Storage::global_user_settings_path().file_name(),
+            Some(std::ffi::OsStr::new("user-settings.json"))
+        );
+        assert_eq!(
+            Storage::global_settings_path(),
+            Storage::global_star_dir().join(SETTINGS_FILE)
+        );
+        let storage = Storage::for_worktree(std::env::temp_dir().join("storage-probe-project"));
+        assert_eq!(
+            storage.local_settings_path(),
+            storage.star_dir().join(SETTINGS_LOCAL_FILE)
+        );
+        assert_eq!(
+            storage.workspace_settings_path(),
+            storage.star_dir().join(SETTINGS_FILE)
         );
     }
 

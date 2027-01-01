@@ -68,11 +68,9 @@ pub fn whole_list_timeout() -> Duration {
 /// 几天前的列表，对"面板里现在该有哪些模型"这个问题也仍然有参考价值，远好过
 /// 一个转不掉的圈。拿不到返回空列表，调用方会显示"拉取失败"。
 pub fn stale_snapshot_for(client: &crate::llm::client::StarClient) -> ModelListResult {
-    let provider_id = client
-        .provider_id
-        .clone()
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| detect_provider_name(&client.base_url));
+    // 缓存桶键必须稳定：有 provider_id 用它；没有 id 的自定义端点用规范化 URL，
+    // 不能再拿 URL 关键词展示名当桶键 —— 多个自定义端点会撞进同一个 "Local/Other" 桶。
+    let provider_id = model_cache_bucket_key(client.provider_id.as_deref(), &client.base_url);
     match crate::agent::model_cache::load(&provider_id) {
         Some(hit) => {
             crate::utils::logging::append_debug_log_line(&format!(
@@ -637,7 +635,7 @@ pub async fn list_models_with_mode(
         })
         .unwrap_or_else(|| current_provider_id.clone());
     let current_provider = if provider_id.is_empty() {
-        detect_provider_name(&star_client.base_url)
+        provider_display_name(None, &star_client.base_url)
     } else {
         provider_id.clone()
     };
@@ -757,14 +755,61 @@ const PROVIDER_URL_PATTERNS: &[(&[&str], &str)] = &[
     (&["ollama"], "Ollama"),
 ];
 
-/// Detect provider name from base URL
-pub(crate) fn detect_provider_name(base_url: &str) -> String {
+/// 按 base URL 关键词推断展示名。只作为最后回退 —— 优先用 provider 元数据 / id。
+fn detect_provider_name(base_url: &str) -> String {
     let url = base_url.to_lowercase();
     PROVIDER_URL_PATTERNS
         .iter()
         .find(|(needles, _)| needles.iter().any(|needle| url.contains(*needle)))
         .map(|(_, name)| (*name).to_string())
         .unwrap_or_else(|| "Local/Other".to_string())
+}
+
+/// Provider 的展示名：优先内建元数据名称，其次自定义 provider 的 id 本身，
+/// URL 关键词推断只作最后回退。
+pub(crate) fn provider_display_name(provider_id: Option<&str>, base_url: &str) -> String {
+    if let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(meta) = crate::core::config::providers::get_provider_by_id(id) {
+            return meta.name.to_string();
+        }
+        return id.to_string();
+    }
+    detect_provider_name(base_url)
+}
+
+/// 模型列表缓存桶键。
+///
+/// 优先用稳定的 provider id；没有 id（只配了环境变量或旧配置）时用规范化后的
+/// base URL（`url:` 前缀避免与真实 provider id 撞名）。同一端点大小写/尾斜杠
+/// 不同仍落到同一个桶；两个不同的自定义端点不会再共用 `Local/Other` 桶。
+pub(crate) fn model_cache_bucket_key(provider_id: Option<&str>, base_url: &str) -> String {
+    if let Some(id) = provider_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return id.to_string();
+    }
+    let normalized = normalize_endpoint_url(base_url);
+    if normalized.is_empty() {
+        crate::agent::model_cache::DEFAULT_BUCKET.to_string()
+    } else {
+        format!("url:{normalized}")
+    }
+}
+
+/// 规范化端点 URL：小写 scheme/host、去掉尾斜杠、默认端口归一。
+fn normalize_endpoint_url(base_url: &str) -> String {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match url::Url::parse(trimmed) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_scheme(&parsed.scheme().to_ascii_lowercase());
+            let path = parsed.path().trim_end_matches('/').to_string();
+            parsed.set_path(&path);
+            // host 在 Url 内部已小写化；默认端口由 url 解析器省略。
+            parsed.to_string()
+        }
+        Err(_) => trimmed.trim_end_matches('/').to_ascii_lowercase(),
+    }
 }
 
 /// 清除模型列表缓存（切换 provider 时调用）
@@ -888,6 +933,55 @@ mod tests {
         // 补条逻辑会重新按当次的 provider 判断，不会固化一条假归属。
         let from_cache = cached;
         assert!(from_cache.is_empty());
+    }
+
+    /// 两个没有 provider_id 的自定义端点不能落进同一个缓存桶。
+    #[test]
+    fn custom_endpoints_without_provider_id_do_not_share_cache_bucket() {
+        let a = model_cache_bucket_key(None, "https://gw-a.example.com/v1/");
+        let b = model_cache_bucket_key(None, "https://gw-b.example.com/v1");
+        assert_ne!(
+            a, b,
+            "different custom endpoints must use different buckets"
+        );
+        assert_ne!(a, "Local/Other");
+        assert_ne!(a, crate::agent::model_cache::DEFAULT_BUCKET);
+        // 同一端点的大小写 / 尾斜杠差异归一到同一个桶。
+        assert_eq!(
+            a,
+            model_cache_bucket_key(None, "HTTPS://GW-A.example.com/v1")
+        );
+        // 有 provider id 时以 id 为桶键，与 URL 无关。
+        assert_eq!(
+            model_cache_bucket_key(Some("my-gateway"), "https://gw-a.example.com/v1"),
+            "my-gateway"
+        );
+        // 空 URL 退回默认桶，不产生 `url:` 空桶。
+        assert_eq!(
+            model_cache_bucket_key(None, "   "),
+            crate::agent::model_cache::DEFAULT_BUCKET
+        );
+    }
+
+    /// 展示名优先 provider 元数据 / id，URL 关键词只作最后回退。
+    #[test]
+    fn provider_display_name_prefers_metadata_then_id() {
+        assert_eq!(
+            provider_display_name(Some("openai"), "https://gw.example.com/v1"),
+            "OpenAI"
+        );
+        assert_eq!(
+            provider_display_name(Some("my-gateway"), "https://gw.example.com/v1"),
+            "my-gateway"
+        );
+        assert_eq!(
+            provider_display_name(None, "https://api.deepseek.com/v1"),
+            "DeepSeek"
+        );
+        assert_eq!(
+            provider_display_name(Some("  "), "https://api.deepseek.com/v1"),
+            "DeepSeek"
+        );
     }
 
     // ---- 缓存命中路径的声明候选集合并 ----

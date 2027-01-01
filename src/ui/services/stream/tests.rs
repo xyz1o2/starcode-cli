@@ -5049,7 +5049,9 @@ async fn latest_provider_usage_replaces_prior_response_and_unknown_cache_clears_
     assert_eq!(state.cache_read_tokens, 0);
     assert_eq!(state.cache_creation_tokens, 0);
     let expected = crate::ui::utils::cost::compute_response_cost(&first, "gpt-4o")
-        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o");
+        .expect("gpt-4o has pricing")
+        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o")
+            .expect("gpt-4o has pricing");
     assert_eq!(state.response_costs.get(&message_id), Some(&expected));
 }
 
@@ -5298,7 +5300,9 @@ async fn terminal_messages_settle_accumulated_cost_once_and_ignore_late_usage() 
     }
 
     let expected = crate::ui::utils::cost::compute_response_cost(&first, "gpt-4o")
-        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o");
+        .expect("gpt-4o has pricing")
+        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o")
+            .expect("gpt-4o has pricing");
     handle_stream_update(&mut state, StreamMessage::Done { message_id }, &agent_tx)
         .await
         .unwrap();
@@ -5340,7 +5344,8 @@ async fn error_settles_accumulated_cost_once() {
         total_tokens: 120,
         ..Default::default()
     };
-    let expected = crate::ui::utils::cost::compute_response_cost(&usage, "gpt-4o");
+    let expected = crate::ui::utils::cost::compute_response_cost(&usage, "gpt-4o")
+        .expect("gpt-4o has pricing");
 
     handle_stream_update(
         &mut state,
@@ -5510,7 +5515,9 @@ async fn auto_continue_retains_accumulated_cost_for_same_message_id() {
         .unwrap();
 
     let expected = crate::ui::utils::cost::compute_response_cost(&first, "gpt-4o")
-        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o");
+        .expect("gpt-4o has pricing")
+        + crate::ui::utils::cost::compute_response_cost(&second, "gpt-4o")
+            .expect("gpt-4o has pricing");
     assert_eq!(state.total_cost, expected);
     assert!(!state.response_costs.contains_key(&message_id));
     assert!(!state.response_models.contains_key(&message_id));

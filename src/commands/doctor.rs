@@ -187,7 +187,7 @@ async fn render_config_section() -> String {
     let mut out = String::new();
 
     // 全局配置：provider_store 实际读写的那个文件
-    let global_path = Storage::global_star_dir().join("user-settings.json");
+    let global_path = Storage::global_user_settings_path();
     match std::fs::read_to_string(&global_path) {
         Ok(content) => {
             // 复用 provider_store 的两段式判定，保证这里报的口径和加载时一致

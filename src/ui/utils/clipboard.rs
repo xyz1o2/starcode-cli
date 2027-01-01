@@ -83,7 +83,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     // 空内容一律拒绝：`arboard` 会把剪贴板清空，OSC 52 的空 payload 在部分
     // 终端上同样会被当成「清空」。复制空串从来不是用户的意图。
     if text.is_empty() {
-        return Err("没有可复制的内容".to_string());
+        return Err(crate::core::i18n::t1("ui.clipboard.nothing_to_copy"));
     }
     if let Err(system_err) = copy_via_system(text) {
         // OSC 52：转义序列直接写到 stdout，不经过任何剪贴板服务。
@@ -101,7 +101,9 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         };
         match result {
             Ok(()) => Ok(()),
-            Err(osc_err) => Err(format!("{system_err}; OSC 52 也失败: {osc_err}")),
+            Err(osc_err) => Err(crate::core::i18n::t1("ui.clipboard.osc52_failed")
+                .replace("{system_err}", &system_err)
+                .replace("{osc_err}", &osc_err.to_string())),
         }
     } else {
         Ok(())
@@ -116,8 +118,9 @@ mod tests {
     /// 当成清空，而「复制空内容」从来不是用户的意图。
     #[test]
     fn empty_text_is_rejected_before_touching_the_clipboard() {
+        crate::core::i18n::reset_for_tests();
         let err = copy_to_clipboard("").expect_err("空内容应当被拒绝");
-        assert!(err.contains("没有可复制的内容"), "实际错误：{err}");
+        assert!(err.contains("Nothing to copy"), "实际错误：{err}");
     }
 
     /// 非 tmux 环境：OSC 52 序列原样透传，不加 passthrough 头。

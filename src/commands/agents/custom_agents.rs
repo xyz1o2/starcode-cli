@@ -317,16 +317,10 @@ pub(super) async fn create_agent_in(
         .await
         .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
 
-    let msg = format!(
-        "Agent 已创建
-
-- id: `{}`
-- scope: `{}`
-- path: `{}`",
-        id,
-        agent_scope_label(scope),
-        path.display()
-    );
+    let msg = crate::core::i18n::t1("cmd.agents.created")
+        .replace("{id}", &id)
+        .replace("{scope}", agent_scope_label(scope))
+        .replace("{path}", &path.display().to_string());
     ctx.state
         .chat_history
         .push(crate::types::ChatEntry::assistant(msg).with_streaming(false));
@@ -453,16 +447,10 @@ pub(super) async fn edit_agent_in(
             .map_err(|e| format!("failed to remove old file {}: {}", source_path.display(), e))?;
     }
 
-    let msg = format!(
-        "Agent 已更新
-
-- id: `{}`
-- scope: `{}`
-- path: `{}`",
-        new_id,
-        agent_scope_label(target_scope),
-        target_path.display()
-    );
+    let msg = crate::core::i18n::t1("cmd.agents.updated")
+        .replace("{id}", &new_id)
+        .replace("{scope}", agent_scope_label(target_scope))
+        .replace("{path}", &target_path.display().to_string());
     ctx.state
         .chat_history
         .push(crate::types::ChatEntry::assistant(msg).with_streaming(false));
@@ -487,9 +475,9 @@ pub(super) async fn delete_agent_in(
     let storage = crate::core::config::storage::Storage::new(cwd.to_path_buf());
     let Some((path, scope)) = resolve_agent_path(&storage, &name, user) else {
         let msg = if user {
-            format!("未找到 user scope agent `{}`", name)
+            crate::core::i18n::t1("cmd.agents.not_found_user").replace("{name}", &name)
         } else {
-            format!("未找到 agent `{}` (checked project + user scopes)", name)
+            crate::core::i18n::t1("cmd.agents.not_found_all_scopes").replace("{name}", &name)
         };
         ctx.state
             .chat_history
@@ -501,13 +489,10 @@ pub(super) async fn delete_agent_in(
         .await
         .map_err(|e| format!("failed to remove {}: {}", path.display(), e))?;
 
-    let msg = format!(
-        "已删除 agent `{}` from {} scope
-- path: `{}`",
-        name,
-        agent_scope_label(scope),
-        path.display()
-    );
+    let msg = crate::core::i18n::t1("cmd.agents.deleted")
+        .replace("{name}", &name)
+        .replace("{scope}", agent_scope_label(scope))
+        .replace("{path}", &path.display().to_string());
     ctx.state
         .chat_history
         .push(crate::types::ChatEntry::assistant(msg).with_streaming(false));
@@ -603,9 +588,9 @@ pub(super) async fn remove_agent_in(
     }
 
     let msg = if removed {
-        format!("已删除 agent `{}`", name)
+        crate::core::i18n::t1("cmd.agents.deleted_project_only").replace("{name}", &name)
     } else {
-        format!("未找到 agent `{}` (仅检查项目级 .star/agents)", name)
+        crate::core::i18n::t1("cmd.agents.not_found_project_only").replace("{name}", &name)
     };
 
     ctx.state
@@ -736,7 +721,7 @@ mod tests {
         assert!(content.contains("PR review quality gate"), "{content}");
 
         let out = last(&state);
-        assert!(out.contains("Agent 已创建"), "{out}");
+        assert!(out.contains("Agent created"), "{out}");
         assert!(out.contains("- id: `reviewer`"), "{out}");
         assert!(out.contains("- scope: `project`"), "{out}");
         assert!(out.contains(&path.display().to_string()), "{out}");
@@ -1007,7 +992,7 @@ mod tests {
         assert!(!content.contains("old description"), "{content}");
         assert!(content.contains("claude-sonnet-5-5"), "{content}");
         assert!(content.contains("Read"), "tools must survive: {content}");
-        assert!(last(&state).contains("Agent 已更新"));
+        assert!(last(&state).contains("Agent updated"));
     }
 
     #[tokio::test]
@@ -1229,7 +1214,7 @@ mod tests {
 
         assert!(!agents_dir(dir.path()).join("reviewer.md").exists());
         let out = last(&state);
-        assert!(out.contains("已删除 agent `reviewer`"), "{out}");
+        assert!(out.contains("Deleted agent `reviewer`"), "{out}");
         assert!(out.contains("from project scope"), "{out}");
     }
 
@@ -1261,7 +1246,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(last(&state).contains("未找到 user scope agent `ghost`"));
+        assert!(last(&state).contains("user-scope agent `ghost` not found"));
     }
 
     // ── 导入 / 移除 ─────────────────────────────────────────────
@@ -1360,7 +1345,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(last(&state).contains("已删除 agent `reviewer`"));
+        assert!(last(&state).contains("Deleted agent `reviewer`"));
         assert!(!agents_dir(dir.path()).join("reviewer.md").exists());
 
         remove_agent_in(
@@ -1373,7 +1358,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(last(&state).contains("仅检查项目级"));
+        assert!(last(&state).contains("checked only the project scope"));
     }
 
     // ── 名称工具 ────────────────────────────────────────────────

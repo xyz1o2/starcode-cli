@@ -608,6 +608,10 @@ fn build_star_response(result: CompletionResult) -> StarResponse {
 /// Convert rig Usage to StarUsage.
 ///
 /// 0.46 的 Usage 用 `Option<u64>` 区分未报告（None）与显式零值（Some(0)）。
+///
+/// rig 0.46 的跨 provider 契约：`input_tokens` 是**全部输入**，缓存读/写是其
+/// 子集（Anthropic 解码器会把 `input + cache_read + cache_creation` 折算进去）。
+/// 所以 `prompt_tokens` 含缓存 token，成本计算按「prompt_tokens - 缓存」分离普通输入。
 fn convert_usage(usage: &rig_core::completion::request::Usage) -> StarUsage {
     let u64_or_0 = |v: Option<u64>| v.unwrap_or(0);
     let cached = u64_or_0(usage.cached_input_tokens);
@@ -624,9 +628,8 @@ fn convert_usage(usage: &rig_core::completion::request::Usage) -> StarUsage {
     }
 }
 
-/// 缓存命中时 `input_tokens` 会很小（大头记在 cached_input_tokens 上），所以
-/// 判「服务端没报 usage」必须把缓存计数也算进来，否则高命中率的那一轮会被
-/// 当成"没有 usage"而丢掉。
+/// 判「服务端没报 usage」：`Usage::is_reported` 在任一字段非 None 时即为真，
+/// 缓存计数（含显式 0）已覆盖在结构体里，不需要额外把缓存计数加回来。
 fn usage_reported(usage: &rig_core::completion::request::Usage) -> bool {
     usage.is_reported()
 }

@@ -326,9 +326,7 @@ impl SettingsManager {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let user_settings_path = match test_user_settings_path() {
             Some(path) => path,
-            None => {
-                crate::core::config::storage::Storage::global_star_dir().join("user-settings.json")
-            }
+            None => crate::core::config::storage::Storage::global_user_settings_path(),
         };
         let cwd = std::env::current_dir()?;
         let project_root = crate::core::utils::paths::resolve_project_root(&cwd);
