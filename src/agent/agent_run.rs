@@ -657,11 +657,9 @@ impl Agent {
             // Uses Anthropic-style cache_control: {"type": "ephemeral"} on static
 
             // 读取 output_style 设置
-            let output_style = dirs::home_dir()
-                .map(|h| {
-                    crate::core::utils::paths::star_path(&h, "user-settings.json")
-                })
-                .and_then(|p| std::fs::read_to_string(p).ok())
+            let output_style =
+                std::fs::read_to_string(crate::core::config::storage::Storage::global_user_settings_path())
+                    .ok()
                 .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
                 .and_then(|v| v.get("output_style").and_then(|s| s.as_str()).map(String::from));
             // system prompt parts, saving 30-50% token costs on repeated turns.

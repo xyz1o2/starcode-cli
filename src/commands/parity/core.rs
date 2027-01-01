@@ -172,7 +172,7 @@ pub async fn env(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandResu
     // 路径必须与代码实际读写的一致：provider_store 用的是 ~/.star/user-settings.json，
     // 不是 settings.json。列错文件，用户照着改了也不生效，只会以为配置被吞了。
     let mut paths: Vec<PathBuf> = Vec::new();
-    paths.push(crate::core::config::storage::Storage::global_star_dir().join("user-settings.json"));
+    paths.push(crate::core::config::storage::Storage::global_user_settings_path());
     if let Ok(cwd) = std::env::current_dir() {
         paths.push(
             crate::core::config::storage::Storage::new(cwd.clone()).workspace_settings_path(),

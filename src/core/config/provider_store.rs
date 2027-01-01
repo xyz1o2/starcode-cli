@@ -96,7 +96,7 @@ impl Default for ProviderStore {
 impl ProviderStore {
     pub fn new() -> Self {
         // Unified Config: Use user-settings.json instead of providers.json
-        let global_config_path = Storage::global_star_dir().join("user-settings.json");
+        let global_config_path = Storage::global_user_settings_path();
 
         // 项目覆盖只从归一化后的根目录读取，避免子目录里的 `.star` 抢占仓库配置。
         let project_config_path = std::env::current_dir().ok().and_then(|cwd| {

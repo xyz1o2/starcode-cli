@@ -777,7 +777,7 @@ fn setting_sources_section(state: &crate::ui::state::ChatState) -> Vec<String> {
         ),
         (
             "user",
-            Storage::global_star_dir().join("user-settings.json"),
+            Storage::global_user_settings_path(),
             "defaultModel / providers / apiKey",
         ),
         (
@@ -787,7 +787,7 @@ fn setting_sources_section(state: &crate::ui::state::ChatState) -> Vec<String> {
         ),
         (
             "local",
-            storage.star_dir().join("settings.local.json"),
+            storage.local_settings_path(),
             "personal overrides (gitignored)",
         ),
     ];
