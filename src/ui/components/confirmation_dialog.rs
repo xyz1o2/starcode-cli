@@ -264,6 +264,26 @@ fn is_silent_receipt(outcome: &str, state: crate::types::ConfirmationOutcomeStat
     }
 }
 
+/// 禁用的授权选项：仍占位（保持四项布局），但文字弱化并带删除线，
+/// 与可用项一眼可辨。
+fn disabled_option(choice: usize, label: &str, palette: &ConfirmPalette) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("  ", Style::default()),
+        Span::styled(
+            format!("{choice}. "),
+            Style::default()
+                .fg(palette.faint)
+                .add_modifier(Modifier::DIM | Modifier::CROSSED_OUT),
+        ),
+        Span::styled(
+            label.to_string(),
+            Style::default()
+                .fg(palette.faint)
+                .add_modifier(Modifier::DIM | Modifier::CROSSED_OUT),
+        ),
+    ])
+}
+
 pub fn build_confirmation_card_block(
     confirmation: &crate::types::ToolConfirmation,
     wrap_width: usize,
@@ -631,27 +651,62 @@ pub fn build_confirmation_card_block(
     // 文案里不要再写 "1. " —— option() 自己会加序号和当前项的 `>` 标记，
     // 写了就渲染成 "1. 1. Allow once"（见 confirmation_dialog 的历史截图）。
     //
-    // 一次性确认（敏感文件门闸命中）不提供「本会话允许」「总是允许」：
-    // 运行时不会保存这两种授权，列出来只会让用户以为「选了没效果」。
-    // 只给「允许一次 / 拒绝」，并在选项上方说明原因。
+    // 选项表由 `ToolConfirmation::permission_options` 统一给出：
+    // - 一次性确认（直接读写敏感文件）：只有「1. 允许一次 / 2. 拒绝」并说明原因；
+    // - 其余确认固定四项；某个授权不可用时该项禁用并显示原因（而不是消失，
+    //   避免「有时 2 个、有时 4 个」的困惑）。
     if confirmation.presentation.one_shot_only {
-        for wrapped in crate::ui::utils::text::wrap_detail(
-            i18n::t1("ui.confirm.one_shot.notice").trim(),
-            wrap_width.saturating_sub(2).max(1),
-        ) {
+        let notice = confirmation
+            .presentation
+            .one_shot_reason
+            .as_deref()
+            .map(str::to_string)
+            .unwrap_or_else(|| i18n::t1("ui.confirm.one_shot.notice"));
+        for wrapped in
+            crate::ui::utils::text::wrap_detail(notice.trim(), wrap_width.saturating_sub(2).max(1))
+        {
             lines.push(Line::from(Span::styled(
                 format!("  {wrapped}"),
                 Style::default().fg(theme.warning),
             )));
         }
         lines.push(Line::from(""));
-        lines.push(option(1, &i18n::t1("ui.confirm.option.once")));
-        lines.push(option(2, &i18n::t1("ui.confirm.option.deny")));
-    } else {
-        lines.push(option(1, &i18n::t1("ui.confirm.option.once")));
-        lines.push(option(2, &i18n::t1("ui.confirm.option.session")));
-        lines.push(option(3, &i18n::t1("ui.confirm.option.always")));
-        lines.push(option(4, &i18n::t1("ui.confirm.option.deny")));
+    }
+    for choice in confirmation.permission_options() {
+        let number = confirmation.permission_option_display_number(choice);
+        let label = match choice {
+            crate::types::PermissionOption::Once => i18n::t1("ui.confirm.option.once"),
+            crate::types::PermissionOption::Session => i18n::t1("ui.confirm.option.session"),
+            crate::types::PermissionOption::Always => i18n::t1("ui.confirm.option.always"),
+            crate::types::PermissionOption::Deny => i18n::t1("ui.confirm.option.deny"),
+        };
+        let enabled = confirmation.permission_option_enabled(choice);
+        let line = if enabled {
+            option(number, &label)
+        } else {
+            disabled_option(number, &label, &palette)
+        };
+        lines.push(line);
+        if let Some(reason) = confirmation.permission_option_disabled_reason(choice) {
+            for wrapped in crate::ui::utils::text::wrap_detail(
+                &format!("     ({reason})"),
+                wrap_width.saturating_sub(2).max(1),
+            ) {
+                lines.push(Line::from(Span::styled(
+                    wrapped,
+                    Style::default().fg(palette.faint),
+                )));
+            }
+        }
+        // 「总是允许」显示将要保存的窄规则，让用户看清授权范围。
+        if choice == crate::types::PermissionOption::Always && enabled {
+            if let Some(rule) = confirmation.presentation.always_rule.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("     ↳ {}", rule),
+                    Style::default().fg(palette.faint),
+                )));
+            }
+        }
     }
 
     // ── Feedback input (Tab) ──
@@ -1866,6 +1921,58 @@ mod tests {
         assert!(rendered.contains(&i18n::t1("ui.confirm.option.always")));
         let notice = i18n::t1("ui.confirm.one_shot.notice");
         assert!(!rendered.contains(notice.trim()));
+    }
+
+    /// 普通确认固定四项；「本会话允许 / 总是允许」不可用时该项禁用并显示原因，
+    /// 「总是允许」可用时显示将要保存的窄规则。
+    #[test]
+    fn disabled_grant_options_show_reason_and_narrow_rule() {
+        let mut confirmation = conf(
+            ConfirmationType::ShellCommand,
+            ConfirmationDetails::ShellCommand {
+                command: "cat $FILE".to_string(),
+                working_dir: ".".to_string(),
+                estimated_risk: RiskLevel::High,
+                diff_preview: None,
+            },
+        );
+        confirmation.presentation.session_unavailable =
+            Some("cannot be saved for this command".into());
+        confirmation.presentation.always_unavailable =
+            Some("cannot be saved for this command".into());
+        let theme = test_theme();
+        let render = |confirmation: &ToolConfirmation| {
+            build_confirmation_card_block(confirmation, 80, 1, false, false, false, "", &theme)
+                .iter()
+                .map(crate::ui::utils::text::line_plain_text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let rendered = render(&confirmation);
+        for choice in ["1. ", "2. ", "3. ", "4. "] {
+            assert!(rendered.contains(choice), "{choice} missing: {rendered}");
+        }
+        assert!(
+            rendered.contains("cannot be saved for this command"),
+            "disabled reason must be shown: {rendered}"
+        );
+        assert!(rendered.contains(&i18n::t1("ui.confirm.option.session")));
+        assert!(rendered.contains(&i18n::t1("ui.confirm.option.always")));
+        assert!(!rendered.contains("↳"), "{rendered}");
+
+        // 可保存时：四项可用，并展示将要保存的窄规则。
+        confirmation.presentation.session_unavailable = None;
+        confirmation.presentation.always_unavailable = None;
+        confirmation.presentation.always_rule = Some("Bash(exact: cat $(echo x))".into());
+        let rendered = render(&confirmation);
+        assert!(
+            rendered.contains("↳ Bash(exact: cat $(echo x))"),
+            "always rule must be shown: {rendered}"
+        );
+        assert!(
+            !rendered.contains("cannot be saved for this command"),
+            "{rendered}"
+        );
     }
 
     /// 测试用主题 —— `ThemeManager::new()` 是纯构造（13 套硬编码预设），无需固定。

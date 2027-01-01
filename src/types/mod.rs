@@ -1463,11 +1463,33 @@ pub struct ConfirmationPresentation {
     /// 工具自身的安全提示，独立于命令展示，不能被自动审批诊断覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_warning: Option<String>,
-    /// 这次批准只对当前调用有效：运行时不会保存会话级或持久级授权
-    /// （敏感文件门闸）。界面据此只提供「允许一次 / 拒绝」并说明原因；
-    /// 旧会话没有该字段时按 `false`（普通确认）处理。
+    /// 这次批准**不能保存**：运行时不会保存会话级或持久级授权。
+    /// 只用于直接读写敏感文件本身（`.env` / `*.pem` / SSH 私钥 /
+    /// `.git-credentials`）这类每次必问的确认。界面据此只提供
+    /// 「允许一次 / 拒绝」两项并说明原因；旧会话没有该字段时按 `false` 处理。
     #[serde(default)]
     pub one_shot_only: bool,
+    /// 一次性确认的说明文案（缺省时使用通用 `ui.confirm.one_shot.notice`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_shot_reason: Option<String>,
+    /// 「本会话允许」不可用时的原因。界面仍渲染四项，但该选项禁用并显示原因，
+    /// 键盘选择也会跳过它——避免出现「选了没效果」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_unavailable: Option<String>,
+    /// 「总是允许」不可用时的原因（同上，禁用并显示原因）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_unavailable: Option<String>,
+    /// 「总是允许」将要保存的窄规则摘要（敏感动态命中时展示，让用户看清
+    /// 保存的到底是什么）。`None` 表示沿用工具级授权，不展示规则。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_rule: Option<String>,
+}
+
+impl ConfirmationPresentation {
+    /// 普通确认是否同时提供「本会话允许 / 总是允许」。
+    pub fn grants_available(&self) -> bool {
+        self.session_unavailable.is_none() && self.always_unavailable.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1523,10 +1545,101 @@ impl ConfirmationOutcomeState {
     }
 }
 
+/// 权限确认弹窗里的一个选项。数字键 1-4 与渲染顺序一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionOption {
+    /// 1：只放行本次调用。
+    Once,
+    /// 2：本会话允许。一次性确认里 2 号是「拒绝」。
+    Session,
+    /// 3：总是允许（保存授权）。
+    Always,
+    /// 4：拒绝。一次性确认里拒绝在 2 号位。
+    Deny,
+}
+
+impl PermissionOption {
+    /// 渲染与数字键使用的编号（1-based）。
+    pub fn number(self) -> usize {
+        match self {
+            Self::Once => 1,
+            Self::Session => 2,
+            Self::Always => 3,
+            Self::Deny => 4,
+        }
+    }
+}
+
 impl ToolConfirmation {
     /// 裁决状态是唯一真相源。展示文案只负责显示，不参与语义判断。
     pub fn resolved_outcome_state(&self) -> ConfirmationOutcomeState {
         self.outcome_state
+    }
+
+    /// 本次确认实际显示的选项列表。
+    ///
+    /// - 一次性确认（`one_shot_only`，直接读写敏感文件）：只有
+    ///   「1. 允许一次 / 2. 拒绝」两项；
+    /// - 其余确认固定四项（允许一次 / 本会话允许 / 总是允许 / 拒绝），
+    ///   某个授权不可用时该选项禁用并给出原因，而不是悄悄消失。
+    pub fn permission_options(&self) -> Vec<PermissionOption> {
+        if self.presentation.one_shot_only {
+            vec![PermissionOption::Once, PermissionOption::Deny]
+        } else {
+            vec![
+                PermissionOption::Once,
+                PermissionOption::Session,
+                PermissionOption::Always,
+                PermissionOption::Deny,
+            ]
+        }
+    }
+
+    /// 选项当前是否可选。禁用项不能被数字键/方向键选中，也不能提交。
+    pub fn permission_option_enabled(&self, option: PermissionOption) -> bool {
+        if self.presentation.one_shot_only {
+            return matches!(option, PermissionOption::Once | PermissionOption::Deny);
+        }
+        match option {
+            PermissionOption::Session => self.presentation.session_unavailable.is_none(),
+            PermissionOption::Always => self.presentation.always_unavailable.is_none(),
+            PermissionOption::Once | PermissionOption::Deny => true,
+        }
+    }
+
+    /// 选项被禁用的原因（界面原样显示，说明为什么不能选）。
+    pub fn permission_option_disabled_reason(&self, option: PermissionOption) -> Option<&str> {
+        if self.presentation.one_shot_only {
+            return None;
+        }
+        match option {
+            PermissionOption::Session => self.presentation.session_unavailable.as_deref(),
+            PermissionOption::Always => self.presentation.always_unavailable.as_deref(),
+            PermissionOption::Once | PermissionOption::Deny => None,
+        }
+    }
+
+    /// 按数字键/下标取对应的选项。一次性确认只有两项：1 是允许一次、2 是拒绝。
+    pub fn permission_option_by_number(&self, number: usize) -> Option<PermissionOption> {
+        if self.presentation.one_shot_only {
+            return match number {
+                1 => Some(PermissionOption::Once),
+                2 => Some(PermissionOption::Deny),
+                _ => None,
+            };
+        }
+        self.permission_options()
+            .into_iter()
+            .find(|option| option.number() == number)
+    }
+
+    /// 选项在界面上的显示编号（1-based）。一次性确认的拒绝显示为 2 号，
+    /// 与 `permission_option_by_number(2)` 对应；其余确认按固定顺序 1-4。
+    pub fn permission_option_display_number(&self, option: PermissionOption) -> usize {
+        if self.presentation.one_shot_only && option == PermissionOption::Deny {
+            return 2;
+        }
+        option.number()
     }
 }
 

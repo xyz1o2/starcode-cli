@@ -25,16 +25,31 @@
 //! - Bash 的赋值、选项与相邻引号拼接也扫描；同一条命令内用字面量绑定的变量
 //!   （`for t in a b` 的循环变量、`NAME=字面量`）视为惰性不弹框，但字面量值
 //!   本身仍查敏感文件名；无法静态判断的变量/命令展开（`$(...)`、反引号、
-//!   进程替换、未绑定变量出现在路径或读写命令参数）保守要求确认。纯输出命令
-//!   （`echo`/`printf`/`pwd`/`true`/`false`/`:`）的参数里出现未绑定变量不算命中。
-//!   解析失败、语法错误、超过长度/节点/子命令/嵌套上限一律按动态命中（失败关闭）。
-//!   脚本、编码路径和解释器仍可能隐藏访问，不能替代 OS 隔离。
+//!   进程替换、未绑定变量出现在路径或读写命令参数）保守要求确认。
+//! - 动态展开细化规则（2027-01）：
+//!   * 纯输出命令（`echo`/`printf`/`pwd`/`true`/`false`/`:`）参数里的未绑定变量
+//!     不算命中；其中的命令替换只有在内部全部是只读/纯输出命令时才不算命中
+//!     （`echo $(ls)` 不命中；`echo $(rm -rf x)`、`echo $(cat .env)` 仍命中）。
+//!   * 只读命令分两类：元数据类（`ls`/`stat`/`du`/`tree`/`basename`/`realpath`/
+//!     `which`/...）允许未绑定变量与循环变量；内容读取类（`cat`/`head`/`tail`/
+//!     `wc`/`sort`/`uniq`/`grep`/`rg`/...）只允许由**非敏感通配列表**产生的
+//!     循环变量，未绑定变量（`cat $FILE`）与命令替换（`cat $(echo x)`）仍按
+//!     动态命中。
+//!   * `find`/`fd` 默认按元数据只读命令处理；出现 `-delete`/`-fprint*`/`-fls`
+//!     或 `-exec` 等动作时按动态命中，除非 `-exec` 目标是只读命令且带
+//!     `-name`/`-iname`/`-path` 过滤器（过滤器通配不得能匹配敏感文件名）。
+//!     因此 `find . -exec cat {} +`、`find . -exec rm {} +`、`find . -delete`
+//!     命中；`find . -name '*.rs' -exec cat {} +` 不命中；字面量 `.env` 仍命中。
+//!   * 通配列表本身若可能匹配敏感文件名（`*`、`*.env` 等）仍按动态命中；
+//!     `for d in src/*/` 这类目录通配不视为敏感列表，`$d` 在只读命令里可用。
+//!   * 解析失败、语法错误、超过长度/节点/子命令/嵌套上限一律按动态命中（失败关闭）。
+//!     脚本、编码路径和解释器仍可能隐藏访问，不能替代 OS 隔离。
 //!
 //! 与 `compact::post_compact_cleanup` 的 sensitive_patterns 不同：
 //! 那边是**内容**脱敏（把已读进上下文的 api_key 值抹掉），这里是
 //! **访问路径**门控（根本不让你读）。两者互补，口径不必共用。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// `.env.<模板后缀>` 的豁免集合：这些是给用户照抄的模板，里面没有真密钥。
@@ -133,6 +148,115 @@ const DYNAMIC: &str = "dynamic shell expansion";
 /// 纯输出命令：参数里出现未绑定变量不访问文件，不要求确认。
 const PURE_OUTPUT_COMMANDS: [&str; 6] = ["echo", "printf", "pwd", "true", "false", ":"];
 
+/// 只读元数据命令：只列目录/读元信息，不读取文件内容，也不写文件。
+/// 参数里的未绑定变量和循环变量都不视为敏感访问。
+const READ_ONLY_METADATA_COMMANDS: [&str; 14] = [
+    "ls", "ll", "stat", "file", "du", "df", "tree", "basename", "dirname", "realpath", "readlink",
+    "which", "type", "cut",
+];
+
+/// 只读内容命令：不写文件，但会读取参数指定文件的内容。
+/// 只放行由非敏感通配列表产生的循环变量；未绑定变量（`cat $FILE`）仍按动态命中。
+const READ_ONLY_CONTENT_COMMANDS: [&str; 13] = [
+    "cat", "head", "tail", "wc", "sort", "uniq", "column", "diff", "cmp", "grep", "egrep", "fgrep",
+    "rg",
+];
+
+/// `find -exec` 目标可接受的只读命令（元数据与内容读取两类并集）。
+const READ_ONLY_EXEC_TARGETS: [&str; 27] = [
+    "ls", "ll", "stat", "file", "du", "df", "tree", "basename", "dirname", "realpath", "readlink",
+    "which", "type", "cut", "cat", "head", "tail", "wc", "sort", "uniq", "column", "diff", "cmp",
+    "grep", "egrep", "fgrep", "rg",
+];
+
+/// 单个命令的参数展开策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgPolicy {
+    /// 纯输出命令：未绑定变量、循环变量与只读命令替换都不命中。
+    PureOutput,
+    /// 只读元数据命令：未绑定变量与循环变量不命中，命令替换仍命中。
+    ReadOnlyMetadata,
+    /// 只读内容命令：只有非敏感通配列表产生的循环变量不命中。
+    ReadOnlyContent,
+    /// `find` / `fd`：元数据策略 + 写动作/exec 目标额外检查。
+    ReadOnlyFind,
+    /// 其余命令：任何动态展开都命中。
+    Strict,
+}
+
+impl ArgPolicy {
+    fn allows_unbound(self) -> bool {
+        matches!(
+            self,
+            Self::PureOutput | Self::ReadOnlyMetadata | Self::ReadOnlyFind
+        )
+    }
+
+    fn allows_loop_var(self) -> bool {
+        !matches!(self, Self::Strict)
+    }
+
+    fn allows_substitution(self) -> bool {
+        matches!(self, Self::PureOutput)
+    }
+
+    fn for_command(base: &str) -> Self {
+        if PURE_OUTPUT_COMMANDS.contains(&base) {
+            Self::PureOutput
+        } else if base == "find" || base == "fd" {
+            Self::ReadOnlyFind
+        } else if READ_ONLY_METADATA_COMMANDS.contains(&base) {
+            Self::ReadOnlyMetadata
+        } else if READ_ONLY_CONTENT_COMMANDS.contains(&base) {
+            Self::ReadOnlyContent
+        } else {
+            Self::Strict
+        }
+    }
+}
+
+/// 代表性敏感文件名：用于判断通配模式是否可能匹配敏感文件。
+const SENSITIVE_GLOB_SAMPLES: [&str; 7] = [
+    ".env",
+    ".env.local",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "key.pem",
+    ".git-credentials",
+];
+
+/// 通配模式是否可能匹配任一敏感文件名。模式无法解析时按不安全处理（失败关闭）。
+fn glob_pattern_is_safe(pattern: &str) -> bool {
+    let basename = pattern.rsplit(['/', '\\']).next().unwrap_or(pattern);
+    if !has_unescaped_glob(basename) {
+        return check_literal_path(pattern).is_none();
+    }
+    let Ok(glob) = glob::Pattern::new(basename) else {
+        return false;
+    };
+    !SENSITIVE_GLOB_SAMPLES.iter().any(|sample| {
+        glob.matches_with(
+            sample,
+            glob::MatchOptions {
+                case_sensitive: false,
+                require_literal_separator: false,
+                require_literal_leading_dot: false,
+            },
+        )
+    })
+}
+
+/// `for x in <pattern>` 列表里的通配是否安全：
+/// 以 `/` 结尾的是目录通配（变量指向目录，目录本身不是敏感文件），其余按
+/// 敏感文件通配判定。
+fn glob_list_is_safe(pattern: &str) -> bool {
+    if pattern.ends_with('/') || pattern.ends_with('\\') {
+        return true;
+    }
+    glob_pattern_is_safe(pattern)
+}
+
 /// shell 解释器：`bash -c '<字符串>'` 等后面的字符串要递归解析。
 const SHELL_INTERPRETERS: [&str; 8] = ["bash", "sh", "zsh", "dash", "ksh", "fish", "ash", "mksh"];
 
@@ -180,21 +304,38 @@ fn command_hit_depth(command: &str, depth: usize) -> Option<&'static str> {
         source: command,
         commands: 0,
         depth,
+        strict_commands: 0,
+        last_substitution_strict: false,
+        last_substitution_unbound: false,
+        unsafe_dynamic: 0,
     };
     let mut bindings = Bindings::default();
     analyzer.visit(root, &mut bindings)
 }
 
 /// 同一条命令内由字面量绑定的变量：变量名 → 字面量值。
+/// `wildcard_vars` 记录来自非敏感通配列表（如 `for d in src/*/`）的循环变量：
+/// 这类变量的值可能是任意匹配项，但不是敏感文件名。
 #[derive(Default, Clone)]
 struct Bindings {
     literal: HashMap<String, String>,
+    wildcard_vars: HashSet<String>,
 }
 
 struct Analyzer<'a> {
     source: &'a str,
     commands: usize,
     depth: usize,
+    /// 进入过的严格命令数量：命令替换用它判断内部是否全是只读命令。
+    strict_commands: usize,
+    /// 最近一次 visit_substitution 内部是否含写/非只读命令。
+    last_substitution_strict: bool,
+    /// 最近一次 visit_substitution 内部是否含未绑定变量。
+    last_substitution_unbound: bool,
+    /// 当前命令里无法静态限定的动态展开数量（未绑定变量、非只读命令替换）。
+    /// 用于判断「能否为这条命令保存窄授权」：为 0 时同一条命令的重复执行
+    /// 行为是确定的，可以按完全相同的命令保存授权。
+    unsafe_dynamic: usize,
 }
 
 impl<'a> Analyzer<'a> {
@@ -210,12 +351,9 @@ impl<'a> Analyzer<'a> {
             "declaration_command" => self.visit_declaration(node, bindings),
             "for_statement" => self.visit_for(node, bindings),
             "command_substitution" | "process_substitution" => {
-                // 会执行代码的展开：内部命中具体类别就返回它，否则一律动态。
-                let mut inner = bindings.clone();
-                if let Some(hit) = self.visit_children(node, &mut inner) {
-                    return Some(hit);
-                }
-                Some(DYNAMIC)
+                // 会执行代码的展开：内部命中具体类别就返回它，否则动态。
+                // 纯输出/只读命令的参数路径由 check_arg 按策略调用 visit_substitution。
+                self.visit_substitution(node, bindings, false)
             }
             "subshell" => {
                 // 子 shell 的赋值不外泄到外层。
@@ -225,7 +363,7 @@ impl<'a> Analyzer<'a> {
             "redirected_statement" => self.visit_redirected_statement(node, bindings),
             "test_command" => self.visit_test_command(node, bindings),
             "heredoc_redirect" => self.visit_heredoc(node, bindings),
-            "file_redirect" => self.visit_file_redirect(node, bindings, false),
+            "file_redirect" => self.visit_file_redirect(node, bindings, ArgPolicy::Strict),
             "herestring_redirect" => self.visit_herestring(node, bindings),
             _ => self.visit_children(node, bindings),
         }
@@ -240,12 +378,10 @@ impl<'a> Analyzer<'a> {
         bindings: &mut Bindings,
     ) -> Option<&'static str> {
         let body = node.child_by_field_name("body");
-        let mut pure = false;
         let mut interpreter = false;
         if let Some(body) = body {
             if let Some(cmd) = first_command(body) {
                 if let Some(name) = command_base_name(cmd, self.source) {
-                    pure = PURE_OUTPUT_COMMANDS.contains(&name.as_str());
                     interpreter = SHELL_INTERPRETERS.contains(&name.as_str());
                 }
             }
@@ -261,7 +397,8 @@ impl<'a> Analyzer<'a> {
             }
             match child.kind() {
                 "file_redirect" => {
-                    if let Some(hit) = self.visit_file_redirect(*child, bindings, pure) {
+                    if let Some(hit) = self.visit_file_redirect(*child, bindings, ArgPolicy::Strict)
+                    {
                         return Some(hit);
                     }
                 }
@@ -386,7 +523,7 @@ impl<'a> Analyzer<'a> {
                         first = Some(lit);
                     }
                 } else {
-                    if let Some(hit) = self.check_arg(item, bindings, false) {
+                    if let Some(hit) = self.check_arg(item, bindings, ArgPolicy::Strict) {
                         return Some(hit);
                     }
                     return Some(DYNAMIC);
@@ -416,7 +553,7 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         // 右侧含展开/替换。
-        if let Some(hit) = self.check_arg(value, bindings, false) {
+        if let Some(hit) = self.check_arg(value, bindings, ArgPolicy::Strict) {
             if !is_append {
                 bindings.literal.remove(&name);
             }
@@ -523,10 +660,18 @@ impl<'a> Analyzer<'a> {
         }
         let mut literals = Vec::new();
         let mut list_dynamic = false;
+        let mut list_safe_wildcard = false;
         for value in &values {
             if let Some(lit) = self.literal_text(*value) {
                 if has_unescaped_glob(&lit) {
-                    list_dynamic = true;
+                    // 目录通配（`src/*/`）与不可能匹配敏感文件名的通配（`*.rs`）
+                    // 只产生「非敏感」的循环变量；可能匹配 `.env`/`*.pem` 等的
+                    // 通配（`*`、`*.env`）仍按动态列表处理。
+                    if glob_list_is_safe(&lit) {
+                        list_safe_wildcard = true;
+                    } else {
+                        list_dynamic = true;
+                    }
                     continue;
                 }
                 if let Some(kind) = check_literal_path(&lit) {
@@ -534,7 +679,7 @@ impl<'a> Analyzer<'a> {
                 }
                 literals.push(lit);
             } else {
-                if let Some(hit) = self.check_arg(*value, bindings, false) {
+                if let Some(hit) = self.check_arg(*value, bindings, ArgPolicy::Strict) {
                     return Some(hit);
                 }
                 list_dynamic = true;
@@ -543,7 +688,12 @@ impl<'a> Analyzer<'a> {
         if !var.is_empty() {
             if list_dynamic {
                 bindings.literal.remove(&var);
+                bindings.wildcard_vars.remove(&var);
+            } else if list_safe_wildcard {
+                bindings.literal.remove(&var);
+                bindings.wildcard_vars.insert(var);
             } else {
+                bindings.wildcard_vars.remove(&var);
                 let first = literals.first().cloned().unwrap_or_default();
                 bindings.literal.insert(var, first);
             }
@@ -554,6 +704,9 @@ impl<'a> Analyzer<'a> {
             }
         }
         if list_dynamic {
+            // 可能匹配敏感文件名的动态列表（`*.env`、`*`）：不能按完全相同
+            // 命令保存授权。
+            self.unsafe_dynamic += 1;
             return Some(DYNAMIC);
         }
         None
@@ -622,27 +775,38 @@ impl<'a> Analyzer<'a> {
                             if let Some(hit) = self.visit_children(child, &mut inner) {
                                 return Some(hit);
                             }
+                            self.unsafe_dynamic += 1;
                             return Some(DYNAMIC);
                         }
-                        _ => return Some(DYNAMIC),
+                        _ => {
+                            self.unsafe_dynamic += 1;
+                            return Some(DYNAMIC);
+                        }
                     }
                 }
                 match var.and_then(|v| command_bindings.literal.get(&v).cloned()) {
                     Some(value) => value,
-                    None => return Some(DYNAMIC),
+                    None => {
+                        self.unsafe_dynamic += 1;
+                        return Some(DYNAMIC);
+                    }
                 }
             }
         };
         let (cmd_name, args) = self.unwrap_wrappers(&cmd_name, args);
         let base = cmd_name.rsplit(['/', '\\']).next().unwrap_or(&cmd_name);
-        let pure = PURE_OUTPUT_COMMANDS.contains(&base);
+        let policy = ArgPolicy::for_command(base);
+        if policy == ArgPolicy::Strict {
+            self.strict_commands += 1;
+        }
         let is_interpreter = SHELL_INTERPRETERS.contains(&base);
 
         // 重定向目标。
         for redirect in &redirects {
             match redirect.kind() {
                 "file_redirect" => {
-                    if let Some(hit) = self.visit_file_redirect(*redirect, &command_bindings, pure)
+                    if let Some(hit) =
+                        self.visit_file_redirect(*redirect, &command_bindings, policy)
                     {
                         return Some(hit);
                     }
@@ -668,6 +832,13 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // find / fd：写动作与 exec 目标单独检查。
+        if policy == ArgPolicy::ReadOnlyFind {
+            if let Some(hit) = self.check_find_actions(base == "fd", &args, &command_bindings) {
+                return Some(hit);
+            }
+        }
+
         // 参数：字面量一律查敏感；含展开的按命令类别判定。
         let mut literal_args: Vec<String> = Vec::new();
         let mut all_literal = true;
@@ -679,7 +850,7 @@ impl<'a> Analyzer<'a> {
                 literal_args.push(lit);
             } else {
                 all_literal = false;
-                if let Some(hit) = self.check_arg(*arg, &command_bindings, pure) {
+                if let Some(hit) = self.check_arg(*arg, &command_bindings, policy) {
                     return Some(hit);
                 }
             }
@@ -808,14 +979,15 @@ impl<'a> Analyzer<'a> {
 
     /// 检查一个含展开的参数值。
     ///
-    /// - 命令替换 / 进程替换：递归内部（命中具体类别就返回），否则动态；
-    /// - 未绑定变量：纯输出命令忽略，其余命令动态；
-    /// - 全部变量都已字面量绑定：惰性，不命中。
+    /// - 命令替换 / 进程替换：递归内部（命中具体类别就返回）；
+    ///   纯输出命令里的命令替换，内部全部是只读/纯输出命令时不算命中；
+    /// - 未绑定变量：按命令策略（纯输出/元数据/循环变量）判定；
+    /// - 拼接里的字面量片段（`$d/.env` 的 `.env`）仍查敏感文件名。
     fn check_arg(
         &mut self,
         node: tree_sitter::Node,
         bindings: &Bindings,
-        pure: bool,
+        policy: ArgPolicy,
     ) -> Option<&'static str> {
         let mut unbound = false;
         let mut subst: Vec<tree_sitter::Node> = Vec::new();
@@ -826,6 +998,11 @@ impl<'a> Analyzer<'a> {
                 "simple_expansion" | "expansion" => {
                     match variable_name_of(n, self.source) {
                         Some(name) if bindings.literal.contains_key(&name) => {}
+                        Some(name) if bindings.wildcard_vars.contains(&name) => {
+                            if !policy.allows_loop_var() {
+                                unbound = true;
+                            }
+                        }
                         _ => unbound = true,
                     }
                     // `${X:-.env}` / `${X:-$(ls)}`：检查展开内部的字面量默认值
@@ -852,7 +1029,15 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 "arithmetic_expansion" | "brace_expression" => {}
-                "word" | "string_content" | "raw_string" | "number" | "ansi_c_string" => {}
+                "word" | "string_content" | "raw_string" | "ansi_c_string" => {
+                    // 拼接片段里的字面量（如 `$d/.env` 的 `.env`）仍然检查。
+                    if let Some(lit) = self.literal_text(n) {
+                        if let Some(kind) = check_literal_path(&lit) {
+                            return Some(kind);
+                        }
+                    }
+                }
+                "number" => {}
                 _ => {
                     let mut cursor = n.walk();
                     let children: Vec<_> = n.children(&mut cursor).collect();
@@ -865,16 +1050,165 @@ impl<'a> Analyzer<'a> {
             }
         }
         if !subst.is_empty() {
+            let allow_readonly = policy.allows_substitution();
             for node in subst {
-                let mut inner = bindings.clone();
-                if let Some(hit) = self.visit_children(node, &mut inner) {
+                if let Some(hit) = self.visit_substitution(node, bindings, allow_readonly) {
                     return Some(hit);
                 }
             }
+            if !allow_readonly {
+                return Some(DYNAMIC);
+            }
+        }
+        if unbound && !policy.allows_unbound() {
+            self.unsafe_dynamic += 1;
             return Some(DYNAMIC);
         }
-        if unbound {
-            return if pure { None } else { Some(DYNAMIC) };
+        None
+    }
+
+    /// 进入一次命令替换 / 进程替换：内部命中具体类别就返回；
+    /// `allow_readonly` 为真时，内部没有写命令（全部是只读/纯输出命令）则不命中。
+    fn visit_substitution(
+        &mut self,
+        node: tree_sitter::Node,
+        bindings: &Bindings,
+        allow_readonly: bool,
+    ) -> Option<&'static str> {
+        let mut inner = bindings.clone();
+        let before = self.strict_commands;
+        let hit = self.visit_children(node, &mut inner);
+        let strict_inside = self.strict_commands.saturating_sub(before);
+        let unbound = contains_unbound_expansion(node, bindings, self.source);
+        self.last_substitution_strict = strict_inside > 0;
+        self.last_substitution_unbound = unbound;
+        if let Some(hit) = hit {
+            return Some(hit);
+        }
+        if allow_readonly && strict_inside == 0 {
+            return None;
+        }
+        // 命令替换内部含写/非只读命令或未绑定变量：不能按「完全相同的命令」
+        // 保存授权（`echo $(rm -rf x)`、`cat $(echo $FILE)`）。
+        if strict_inside > 0 || unbound {
+            self.unsafe_dynamic += 1;
+        }
+        Some(DYNAMIC)
+    }
+
+    /// `find` / `fd` 的写动作与 `-exec` 目标检查。
+    ///
+    /// - 出现 `-delete` / `-fprint*` / `-fls` / `-ok*` 等动作：动态命中；
+    /// - `-exec` / `-execdir` / `-x` 的目标必须是只读命令，且整条命令带有
+    ///   安全的 `-name` / `-iname` / `-path` / `-e` / `-g` 过滤器，否则动态命中
+    ///   （`find . -exec cat {} +` 没有过滤器，命中）。
+    fn check_find_actions(
+        &mut self,
+        is_fd: bool,
+        args: &[tree_sitter::Node],
+        _bindings: &Bindings,
+    ) -> Option<&'static str> {
+        let mut texts: Vec<Option<String>> = Vec::with_capacity(args.len());
+        for arg in args {
+            texts.push(self.literal_text(*arg));
+        }
+        let literal =
+            |index: usize| -> Option<&str> { texts.get(index).and_then(|value| value.as_deref()) };
+        let mut index = 0;
+        let mut has_safe_filter = false;
+        while index < texts.len() {
+            let Some(text) = literal(index) else {
+                index += 1;
+                continue;
+            };
+            match text {
+                "-delete" | "-fls" | "-fprint" | "-fprint0" | "-fprintf" | "-ok" | "-okdir" => {
+                    // 写动作（删除/写文件）：不能按完全相同的命令保存授权。
+                    self.unsafe_dynamic += 1;
+                    return Some(DYNAMIC);
+                }
+                "-name" | "-iname" | "-path" | "-ipath" | "-lname" | "-ilname" => {
+                    let pattern = literal(index + 1);
+                    if let Some(pattern) = pattern {
+                        if let Some(kind) = check_literal_path(pattern) {
+                            return Some(kind);
+                        }
+                        if glob_pattern_is_safe(pattern) {
+                            has_safe_filter = true;
+                        }
+                    }
+                    index += 2;
+                }
+                "-e" | "--extension" if is_fd => {
+                    let pattern = literal(index + 1);
+                    if pattern.is_some_and(|ext| !ext.contains(['/', '\\'])) {
+                        has_safe_filter = true;
+                    }
+                    index += 2;
+                }
+                "-g" | "--glob" if is_fd => {
+                    if literal(index + 1).is_some_and(glob_pattern_is_safe) {
+                        has_safe_filter = true;
+                    }
+                    index += 2;
+                }
+                "-exec" | "-execdir" | "-x" | "-X" | "--exec" | "--exec-batch" => {
+                    let target = literal(index + 1)?;
+                    let target = target.rsplit(['/', '\\']).next().unwrap_or(target);
+                    if !READ_ONLY_EXEC_TARGETS.contains(&target) {
+                        // exec 目标是写/非只读命令（`find . -exec rm {} +`）：
+                        // 可能作用于任意文件（含 `.env`），不可保存授权。
+                        self.unsafe_dynamic += 1;
+                        return Some(DYNAMIC);
+                    }
+                    // 跳过直到 `;` 或 `+` 结束。
+                    index += 2;
+                    while index < texts.len() {
+                        match literal(index) {
+                            Some(";") | Some("+") => break,
+                            _ => index += 1,
+                        }
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        if is_fd {
+            // fd 默认不列隐藏文件，但 -H/--hidden 会列出；有写动作或 exec 时
+            // 必须带安全过滤器。
+            let exec = texts
+                .iter()
+                .any(|t| matches!(t.as_deref(), Some("-x" | "-X" | "--exec" | "--exec-batch")));
+            if exec && !has_safe_filter {
+                return Some(DYNAMIC);
+            }
+            return None;
+        }
+        let exec = texts
+            .iter()
+            .any(|t| matches!(t.as_deref(), Some("-exec" | "-execdir")));
+        if exec && !has_safe_filter {
+            // 没有安全过滤器的 exec（`find . -exec cat {} +`）：可能读到
+            // 任意文件（含 `.env`），不可保存授权。
+            self.unsafe_dynamic += 1;
+            return Some(DYNAMIC);
+        }
+        // 带安全过滤器（如 `-name '*.rs'`）：exec 只会作用在匹配项上；
+        // 若某个过滤器通配可能命中敏感文件名，按动态命中处理。
+        if exec {
+            for index in 0..texts.len() {
+                if matches!(
+                    literal(index),
+                    Some("-name" | "-iname" | "-path" | "-ipath" | "-lname" | "-ilname")
+                ) {
+                    if let Some(pattern) = literal(index + 1) {
+                        if !glob_pattern_is_safe(pattern) {
+                            self.unsafe_dynamic += 1;
+                            return Some(DYNAMIC);
+                        }
+                    }
+                }
+            }
         }
         None
     }
@@ -892,7 +1226,7 @@ impl<'a> Analyzer<'a> {
                         if let Some(kind) = check_literal_path(&lit) {
                             return Some(kind);
                         }
-                    } else if let Some(hit) = self.check_arg(n, bindings, false) {
+                    } else if let Some(hit) = self.check_arg(n, bindings, ArgPolicy::Strict) {
                         return Some(hit);
                     }
                 }
@@ -900,7 +1234,7 @@ impl<'a> Analyzer<'a> {
                 | "expansion"
                 | "command_substitution"
                 | "process_substitution" => {
-                    if let Some(hit) = self.check_arg(n, bindings, false) {
+                    if let Some(hit) = self.check_arg(n, bindings, ArgPolicy::Strict) {
                         return Some(hit);
                     }
                 }
@@ -928,7 +1262,7 @@ impl<'a> Analyzer<'a> {
         &mut self,
         node: tree_sitter::Node,
         bindings: &Bindings,
-        pure: bool,
+        _policy: ArgPolicy,
     ) -> Option<&'static str> {
         let mut cursor = node.walk();
         let children: Vec<_> = node.children(&mut cursor).collect();
@@ -948,8 +1282,7 @@ impl<'a> Analyzer<'a> {
                 continue;
             }
             // 目标含展开：动态。重定向目标就是被访问的路径，无论命令是什么。
-            let _ = pure;
-            if let Some(hit) = self.check_arg(*child, bindings, false) {
+            if let Some(hit) = self.check_arg(*child, bindings, ArgPolicy::Strict) {
                 return Some(hit);
             }
             return Some(DYNAMIC);
@@ -970,7 +1303,7 @@ impl<'a> Analyzer<'a> {
                     if let Some(kind) = check_literal_path(&lit) {
                         return Some(kind);
                     }
-                } else if let Some(hit) = self.check_arg(child, bindings, false) {
+                } else if let Some(hit) = self.check_arg(child, bindings, ArgPolicy::Strict) {
                     return Some(hit);
                 }
             }
@@ -1019,6 +1352,30 @@ impl<'a> Analyzer<'a> {
         }
         None
     }
+}
+
+/// 子树里是否存在未绑定的变量展开（`$X` / `${X}` 且不在同命令字面量绑定中）。
+/// 用于判断命令替换能否按「完全相同的命令」保存授权。
+fn contains_unbound_expansion(node: tree_sitter::Node, bindings: &Bindings, source: &str) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "simple_expansion" | "expansion") {
+            let bound = variable_name_of(n, source).is_some_and(|name| {
+                bindings.literal.contains_key(&name) || bindings.wildcard_vars.contains(&name)
+            });
+            if !bound {
+                return true;
+            }
+        }
+        let mut cursor = n.walk();
+        let children: Vec<_> = n.children(&mut cursor).collect();
+        for child in children {
+            if child.is_named() {
+                stack.push(child);
+            }
+        }
+    }
+    false
 }
 
 /// 在一个语句子树里找第一条 simple command（不进入命令替换等子节点）。
@@ -1280,23 +1637,86 @@ fn path_args(args: &serde_json::Value) -> Vec<String> {
     out
 }
 
-/// 门闸入口：根据工具名和参数判断这次调用是否该先问用户。
+/// 门闸命中的类别：直接命中敏感文件名，还是无法静态判断的展开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitKind {
+    /// 直接访问敏感文件名本身（`cat .env`、`Read .env`、`find . -name .env`）：
+    /// 每次必问，不能保存授权。
+    Sensitive,
+    /// 无法静态判断的动态展开（`cat $FILE`、`for d in src/*/; do cat $d/.env`）：
+    /// 需要确认，但同一形状的调用可由用户选择本会话/总是允许（窄规则）。
+    Dynamic,
+}
+
+/// 门闸入口（兼容旧调用）：命中类别文案。
+#[cfg(test)]
+pub fn guard_hit(tool_name: &str, args: &serde_json::Value) -> Option<&'static str> {
+    guard_hit_kind(tool_name, args).map(|(kind, _)| kind)
+}
+
+/// 命中文案是否属于「动态展开」而非直接访问敏感文件名。
+pub fn hit_is_dynamic(hit: &str) -> bool {
+    hit == DYNAMIC
+}
+
+/// 动态命中的命令能否为「完全相同的命令」保存窄授权。
 ///
-/// 返回 `Some(命中类别)`（如 `.env`、`*.pem`），调用方用它拼确认卡片。
+/// 只接受不含未绑定变量、非只读命令替换的确定性命令：
+/// - `cat $FILE` 里的变量下次可能是 `.env`，不能按命令文本保存授权；
+/// - `cat $(echo x)` / `for d in src/*/; do ... $d ...; done` 对同一命令文本
+///   行为确定，可以按完全相同的命令保存。
+pub fn dynamic_grantable(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_COMMAND_CHARS {
+        return false;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(trimmed, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() || root.descendant_count() > MAX_NODES {
+        return false;
+    }
+    let mut analyzer = Analyzer {
+        source: trimmed,
+        commands: 0,
+        depth: 0,
+        strict_commands: 0,
+        last_substitution_strict: false,
+        last_substitution_unbound: false,
+        unsafe_dynamic: 0,
+    };
+    let mut bindings = Bindings::default();
+    let hit = analyzer.visit(root, &mut bindings);
+    hit == Some(DYNAMIC) && analyzer.unsafe_dynamic == 0
+}
+
+/// 门闸入口：返回命中类别与类别（直接敏感文件 / 动态展开）。
+///
 /// 工具覆盖面：
 /// - Bash：扫 `command` 字符串；
 /// - 其余带路径参数的工具（Read/Write/Edit 家族/Grep/Glob/LS/LSP/Notebook/
 ///   ReadManyFiles）：扫 `file_path`/`path`/`notebook_path`/`paths`。
 ///
 /// MCP 工具（`mcp__*`）不在此列——参数 schema 形态未知，强扫只会误报。
-pub fn guard_hit(tool_name: &str, args: &serde_json::Value) -> Option<&'static str> {
+pub fn guard_hit_kind(
+    tool_name: &str,
+    args: &serde_json::Value,
+) -> Option<(&'static str, HitKind)> {
     if !enabled() || args.is_null() {
         return None;
     }
     let tool_name = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
     if tool_name == "Bash" {
         if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
-            return command_hit(command);
+            return command_hit(command).map(|kind| (kind, classify_hit(kind)));
         }
         return None;
     }
@@ -1305,10 +1725,114 @@ pub fn guard_hit(tool_name: &str, args: &serde_json::Value) -> Option<&'static s
     }
     for path in path_args(args) {
         if let Some(kind) = sensitive_path(&path) {
-            return Some(kind);
+            return Some((kind, HitKind::Sensitive));
         }
     }
     None
+}
+
+fn classify_hit(kind: &'static str) -> HitKind {
+    if kind == DYNAMIC {
+        HitKind::Dynamic
+    } else {
+        HitKind::Sensitive
+    }
+}
+
+/// 为动态展开命中推导「本会话 / 总是允许」可用的窄授权范围。
+///
+/// 返回 `Ok(Some((match_key, rule_display)))`：
+/// - `match_key` 是运行时会话授权的匹配键（当前命令的规范化指纹）；
+/// - `rule_display` 是给用户看的窄规则说明（例如 `Bash: 当前命令的前缀…`）。
+///
+/// 返回 `Err(原因)` 表示该调用**不能保存**授权（`cat $FILE` 这类变量本身
+/// 可能指向任意敏感文件；含 `$(...)`/反引号/重定向的命令无法安全限定）。
+pub fn narrow_grant_scope(
+    tool_name: &str,
+    args: &serde_json::Value,
+    hit: &'static str,
+) -> Result<Option<(String, String)>, String> {
+    if classify_hit(hit) == HitKind::Sensitive {
+        return Err(
+            crate::core::i18n::t1("ui.confirm.reason.sensitive_not_savable").replace("{hit}", hit),
+        );
+    }
+    let canonical = crate::core::tools::constants::resolve_registered_tool_name(tool_name);
+    if canonical != "Bash" {
+        return Err(crate::core::i18n::t1("ui.confirm.reason.no_narrow_rule"));
+    }
+    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+        return Err(crate::core::i18n::t1("ui.confirm.reason.no_command"));
+    };
+    if !dynamic_grantable(command) {
+        return Err(crate::core::i18n::t1(
+            "ui.confirm.reason.variable_expansion",
+        ));
+    }
+    match derive_bash_narrow_rule(command) {
+        Some((match_key, rule_display)) => Ok(Some((match_key, rule_display))),
+        None => Err(crate::core::i18n::t1("ui.confirm.reason.no_narrow_rule")),
+    }
+}
+
+/// 窄规则推导：只对**完全相同的命令**保存授权。
+///
+/// - 含命令替换 / 反引号 / 重定向 / 变量展开的命令：不可保存（无法安全限定范围）；
+/// - 其余动态命中：按规范化后的完整命令文本做指纹，生成 `Bash(exact: <命令>)`，
+///   该规则只匹配同一条命令，不匹配其它命令，也不会匹配任何敏感文件名调用。
+fn derive_bash_narrow_rule(command: &str) -> Option<(String, String)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 500 {
+        return None;
+    }
+    // 重定向 / 反引号 / 多行命令无法用文本指纹稳定匹配；`$(...)` 与目录循环
+    // 的命令文本本身是确定的（是否可保存由 `dynamic_grantable` 判定）。
+    if trimmed.contains(['`', '>', '<']) || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let match_key = exact_command_key(trimmed);
+    Some((
+        match_key,
+        format!("Bash(exact: {})", truncate_display(trimmed, 80)),
+    ))
+}
+
+/// 规范化命令指纹：折叠空白后做稳定哈希，避免把整条命令原样写进授权表。
+fn exact_command_key(command: &str) -> String {
+    let normalized = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("bash-exact:{hash:016x}")
+}
+
+fn truncate_display(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+/// 判断一条命令是否与已保存的窄规则匹配（用于测试与诊断）。
+/// 窄规则只匹配规范化后完全相同的命令。
+#[cfg(test)]
+pub fn narrow_rule_matches(rule_display: &str, command: &str) -> bool {
+    let rule_display = rule_display.trim();
+    let Some(displayed) = rule_display
+        .strip_prefix("Bash(exact: ")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let command = command.trim();
+    if command.chars().count() > 80 {
+        return false;
+    }
+    displayed == command
 }
 
 #[cfg(test)]
@@ -1688,6 +2212,136 @@ mod tests {
             elapsed.as_millis() < 2_000,
             "20 次解析耗时 {elapsed:?}，疑似性能退化"
         );
+    }
+
+    /// 写动作与可能作用于任意文件的 exec（`find . -exec rm {} +`、
+    /// `find . -exec cat {} +`、`echo $(rm -rf x)`）即使命中也不能保存授权。
+    #[test]
+    fn write_actions_and_unfiltered_exec_are_not_grantable() {
+        for command in [
+            "find . -exec rm {} +",
+            "find . -exec cat {} +",
+            "find . -delete",
+            "echo $(rm -rf x)",
+            "cat $FILE",
+            "rm -rf $DIR",
+        ] {
+            assert_eq!(
+                command_hit(command),
+                Some("dynamic shell expansion"),
+                "{command}"
+            );
+            assert!(!dynamic_grantable(command), "{command}");
+        }
+        // 带安全过滤器且只读目标的 exec：按只读规则放行。
+        assert_eq!(
+            command_hit("find . -name '*.rs' -exec cat {} + | wc -l"),
+            None
+        );
+    }
+
+    /// 真实命令（for 目录循环 + find -name '*.rs' -exec cat + wc/sort/head）：
+    /// 动态展开只出现在只读/纯输出命令里，不命中。
+    #[test]
+    fn readonly_dynamic_loop_command_is_not_flagged() {
+        let real = r#"cd /mnt/h/test/starcode && ls src && echo "---" && for d in src/*/; do echo "$d $(find $d -name '*.rs' | wc -l) files $(find $d -name '*.rs' -exec cat {} + | wc -l) lines"; done | sort -t' ' -k4 -nr | head -30"#;
+        assert_eq!(command_hit(real), None, "{real}");
+    }
+
+    /// 细化规则的正例：`for d in src/*/` 的目录通配、只读命令里的循环变量、
+    /// 纯输出命令里的只读命令替换不命中。
+    #[test]
+    fn readonly_dynamic_expansions_are_allowed() {
+        for command in [
+            "for d in src/*/; do echo $d; done",
+            "for d in src/*/; do cat $d; done",
+            "for f in *.rs; do cat $f; done",
+            "echo $(ls)",
+            "echo $(wc -l src/lib.rs)",
+            "ls $DIR",
+            "stat $PATH",
+        ] {
+            assert_eq!(command_hit(command), None, "{command}");
+        }
+    }
+
+    /// 细化规则的保留项：变量可能指向任意文件、写动作、exec 目标、
+    /// 可能匹配敏感文件名的通配仍按动态命中。
+    #[test]
+    fn dangerous_dynamic_expansions_still_hit() {
+        for command in [
+            "cat $FILE",
+            "cat $(echo x)",
+            "rm -rf $DIR",
+            "echo $(rm -rf x)",
+            "find . -exec rm {} +",
+            "find . -exec cat {} +",
+            "find . -delete",
+            "for f in *.env; do cat $f; done",
+            "for f in *; do cat $f; done",
+            "echo $SECRET > $OUT",
+        ] {
+            assert_eq!(
+                command_hit(command),
+                Some("dynamic shell expansion"),
+                "{command}"
+            );
+        }
+        assert_eq!(command_hit("bash -c 'cat .env'"), Some(".env"));
+    }
+
+    /// 动态命中可保存性的区分：变量展开（可能指向任意文件）不可保存；
+    /// 确定性命令（`cat $(echo x)`、目录循环）可按完全相同的命令保存。
+    #[test]
+    fn dynamic_hits_distinguish_grantable_from_variable_expansion() {
+        assert!(!dynamic_grantable("cat $FILE"));
+        assert!(!dynamic_grantable("rm -rf $DIR"));
+        assert!(!dynamic_grantable("cat $(echo $FILE)"));
+        assert!(!dynamic_grantable("cat $(rm -rf x)"));
+        assert!(dynamic_grantable("cat $(printf hidden)"));
+        assert!(dynamic_grantable("cat $(echo x)"));
+        // 可能匹配敏感文件名的通配（`*.env`）不可保存；已按只读规则放行的
+        // 目录循环不再命中，自然也没有可保存的授权。
+        assert!(!dynamic_grantable("for f in *.env; do cat $f; done"));
+        assert_eq!(command_hit("for d in src/*/; do cat $d; done"), None);
+    }
+
+    /// 窄规则只匹配规范化后完全相同的命令，且不会覆盖 `.env` 等敏感调用。
+    #[test]
+    fn narrow_rule_is_exact_and_never_matches_sensitive_commands() {
+        let command = "cat $(echo x)";
+        let args = serde_json::json!({"command": command});
+        let hit = guard_hit_kind("Bash", &args).expect("dynamic hit");
+        assert_eq!(hit.1, HitKind::Dynamic);
+        let (key, rule) = narrow_grant_scope("Bash", &args, hit.0)
+            .expect("scope")
+            .expect("grantable");
+        assert!(!key.is_empty());
+        assert!(rule.starts_with("Bash(exact: "), "{rule}");
+        assert!(narrow_rule_matches(&rule, command));
+        assert!(!narrow_rule_matches(&rule, "cat .env"));
+        assert!(!narrow_rule_matches(&rule, "cat $(echo x) && cat .env"));
+        assert!(!narrow_rule_matches(&rule, "cat $(echo y)"));
+
+        // 直接敏感文件与变量展开：不可保存，并说明原因。
+        let direct = guard_hit_kind("Bash", &serde_json::json!({"command": "cat .env"}))
+            .expect("sensitive hit");
+        assert_eq!(direct.1, HitKind::Sensitive);
+        assert!(narrow_grant_scope(
+            "Bash",
+            &serde_json::json!({"command": "cat .env"}),
+            direct.0
+        )
+        .is_err());
+        let variable = guard_hit_kind("Bash", &serde_json::json!({"command": "cat $FILE"}))
+            .expect("dynamic hit");
+        assert_eq!(variable.1, HitKind::Dynamic);
+        assert!(narrow_grant_scope(
+            "Bash",
+            &serde_json::json!({"command": "cat $FILE"}),
+            variable.0
+        )
+        .is_err());
     }
 
     #[test]

@@ -137,9 +137,9 @@ pub fn render_permission_modal(f: &mut Frame<'_>, area: Rect, state: &ChatState)
             .wrap(Wrap { trim: false }),
         body,
     );
-    // 一次性确认（敏感文件门闸命中）只有「允许一次 / 拒绝」两项，输入处理也只接受 1、2；
-    // 底部提示必须跟着收窄，否则用户会去按 3、4 却毫无反应。来源是确认卡上的
-    // `presentation.one_shot_only`，与输入侧 `pending_confirmation_is_one_shot` 同一事实。
+    // 底部键位提示必须与卡片实际选项数量一致：一次性确认（直接读写敏感文件）
+    // 只有「允许一次 / 拒绝」两项，写 `↑↓/1-2`；其余确认固定四项，写 `↑↓/1-4`
+    // （个别授权禁用时仍占位，只是方向键/数字键会跳过它）。
     let one_shot = !is_ask && confirmation.presentation.one_shot_only;
     f.render_widget(footer_line(theme, is_ask, review, one_shot), footer);
 }
