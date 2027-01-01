@@ -1379,6 +1379,62 @@ mod tests {
         );
     }
 
+    /// 新补进 `DANGEROUS_CODE_EXECUTABLES` 的 shell（fish/dash/ksh/ash/mksh）
+    /// 在 Auto Mode 下必须与 sh/bash 一样被剥离。
+    #[tokio::test]
+    async fn auto_mode_strips_fish_and_other_shell_allow_rules() {
+        let mut engine = engine_in(ApprovalMode::Default);
+        let mut permissions = SettingsPermissions::default();
+        for rule in [
+            "Bash(sh:*)",
+            "Bash(bash:*)",
+            "Bash(fish:*)",
+            "Bash(dash:*)",
+            "Bash(ksh:*)",
+            "Bash(ash:*)",
+            "Bash(mksh:*)",
+        ] {
+            permissions
+                .allow
+                .push(PermissionRuleSpec::parse(rule).expect("parse dangerous rule"));
+        }
+        permissions
+            .allow
+            .push(PermissionRuleSpec::parse("Bash(git status:*)").expect("parse safe rule"));
+        engine.set_settings_permissions(permissions);
+
+        let fish = call("Bash", serde_json::json!({"command": "fish -c 'echo hi'"}));
+        assert_eq!(
+            engine.check(&fish, None).await.decision,
+            PolicyDecision::Allow,
+            "Default mode honors explicit allow"
+        );
+
+        engine.set_approval_mode(ApprovalMode::Auto);
+        for command in [
+            "sh -c 'echo hi'",
+            "bash -c 'echo hi'",
+            "fish -c 'echo hi'",
+            "dash -c 'echo hi'",
+            "ksh -c 'echo hi'",
+            "ash -c 'echo hi'",
+            "mksh -c 'echo hi'",
+        ] {
+            let dangerous = call("Bash", serde_json::json!({"command": command}));
+            assert_eq!(
+                engine.check(&dangerous, None).await.decision,
+                PolicyDecision::AskUser,
+                "{command} allow rule must be stripped in Auto Mode"
+            );
+        }
+        let safe = call("Bash", serde_json::json!({"command": "git status"}));
+        assert_eq!(
+            engine.check(&safe, None).await.decision,
+            PolicyDecision::Allow,
+            "safe allow rule keeps its meaning"
+        );
+    }
+
     #[tokio::test]
     async fn settings_reloaded_in_auto_mode_are_stripped_and_restored() {
         let mut engine = engine_in(ApprovalMode::Auto);
