@@ -235,6 +235,30 @@ pub enum SettingsSource {
 ///
 /// 第三条意味着 `Edit.*` 同时匹配 `Edit` 和 `NotebookEdit`；需要整串匹配就自己写
 /// `^...$`。这里忠实复刻，不加锚点。
+/// 进程内缓存的 matcher 正则编译结果。
+///
+/// `matcher_matches` 在每次工具调用、每条 hook 上都会被调用，而 matcher 来自
+/// 外部 hook 配置；旧实现每次都 `Regex::new(pattern)`，纯浪费。缓存上限
+/// `MAX_CACHED_MATCHER_REGEXES`，超出时整体清空重新积累（配置里的 matcher
+/// 数量远小于这个上限）。只缓存编译成功的结果；编译失败仍走原来的诊断路径。
+fn compiled_matcher_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    const MAX_CACHED_MATCHER_REGEXES: usize = 256;
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(re) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(pattern) {
+        return Ok(re.clone());
+    }
+
+    let re = regex::Regex::new(pattern)?;
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_CACHED_MATCHER_REGEXES {
+        map.clear();
+    }
+    map.insert(pattern.to_string(), re.clone());
+    Ok(re)
+}
+
 pub fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
     let Some(raw) = matcher else {
         return true;
@@ -256,7 +280,7 @@ pub fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
             // 普通工具事件维持精确名称匹配；子代理别名由生命周期事件单独处理。
             .any(|exact| !exact.is_empty() && exact.eq_ignore_ascii_case(tool_name))
     } else {
-        match regex::Regex::new(pattern) {
+        match compiled_matcher_regex(pattern) {
             Ok(re) => re.is_match(tool_name),
             // 编译失败：宁可不放行未知规则，也不让它拦下所有工具。
             Err(e) => {
@@ -574,7 +598,7 @@ pub async fn remove_hook(project_root: &Path, name: &str) -> Result<bool, String
 
 #[cfg(test)]
 mod tests {
-    use super::{condition_matches, ManagedHookEvent};
+    use super::{condition_matches, matcher_matches, ManagedHookEvent};
 
     /// 事件名是对外契约 —— 外部 harness 的 settings.json 按这些名字挂 hook。
     /// 改名会让已配置的 hook 静默失效。
@@ -705,5 +729,15 @@ mod tests {
             Some("Bash"),
             Some("not json")
         ));
+    }
+
+    /// 回归：matcher 正则结果被缓存后语义不变；非法正则仍按原逻辑拒绝。
+    #[test]
+    fn matcher_regex_cache_preserves_semantics() {
+        assert!(matcher_matches(Some("Edit.*"), Some("Edit")));
+        assert!(matcher_matches(Some("Edit.*"), Some("NotebookEdit")));
+        assert!(matcher_matches(Some("Edit.*"), Some("Edit")));
+        assert!(!matcher_matches(Some("Edit.*"), Some("Bash")));
+        assert!(!matcher_matches(Some("[unclosed"), Some("Bash")));
     }
 }

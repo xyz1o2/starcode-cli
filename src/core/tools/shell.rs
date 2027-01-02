@@ -445,14 +445,14 @@ impl ShellToolInvocation {
     }
 
     fn strip_case_insensitive_word<'a>(input: &'a str, word: &str) -> Option<&'a str> {
-        if input.len() < word.len() {
-            return None;
-        }
-
-        let (head, tail) = input.split_at(word.len());
+        // 用 `get(..word.len())` 而不是 `split_at`：word 是 ASCII（"cd" / "chdir" /
+        // "/d"），当 input 以多字节字符开头时 `word.len()` 会落在字符中间，
+        // `split_at` 直接 panic。非字符边界返回 None，等价于「不是该前缀」。
+        let head = input.get(..word.len())?;
         if !head.eq_ignore_ascii_case(word) {
             return None;
         }
+        let tail = &input[word.len()..];
 
         if tail
             .chars()
@@ -2318,5 +2318,79 @@ mod runtime_shadow_tests {
         let separate =
             execute_fixture_command(&other, "printf '%s' \"${FIXTURE_HOOK_ENV:-empty}\"").await;
         assert_eq!(separate.output, "empty");
+    }
+}
+
+#[cfg(test)]
+mod windows_command_normalizer_tests {
+    use super::ShellToolInvocation;
+
+    #[test]
+    fn strip_word_rejects_multibyte_prefix_without_panicking() {
+        // 回归：命令以多字节字符开头时 `split_at(word.len())` 会切在字符中间 panic。
+        for input in [
+            "中文命令",
+            "c中文",
+            "😀x",
+            "测 cd D:\\x",
+            "日本語コマンド",
+            "é",
+        ] {
+            assert!(
+                ShellToolInvocation::strip_case_insensitive_word(input, "cd").is_none(),
+                "{input:?}"
+            );
+            assert!(
+                ShellToolInvocation::strip_case_insensitive_word(input, "chdir").is_none(),
+                "{input:?}"
+            );
+            assert!(
+                ShellToolInvocation::strip_case_insensitive_word(input, "/d").is_none(),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_word_still_removes_ascii_prefixes() {
+        assert_eq!(
+            ShellToolInvocation::strip_case_insensitive_word("cd D:\\x", "cd"),
+            Some(" D:\\x")
+        );
+        assert_eq!(
+            ShellToolInvocation::strip_case_insensitive_word("CD /d", "cd"),
+            Some(" /d")
+        );
+        assert_eq!(
+            ShellToolInvocation::strip_case_insensitive_word("cd", "cd"),
+            Some("")
+        );
+        // 前缀后紧跟非空白字符（例如 "cde"）不是词边界。
+        assert_eq!(
+            ShellToolInvocation::strip_case_insensitive_word("cde", "cd"),
+            None
+        );
+        assert_eq!(
+            ShellToolInvocation::strip_case_insensitive_word("cd命令", "cd"),
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_windows_command_handles_multibyte_commands() {
+        // 端到端：Windows 规范化入口对中文命令不得 panic，且原样返回。
+        assert_eq!(
+            ShellToolInvocation::normalize_windows_shell_command("中文命令"),
+            "中文命令"
+        );
+        assert_eq!(
+            ShellToolInvocation::normalize_windows_shell_command("😀x"),
+            "😀x"
+        );
+        // 正常的 cd 盘符改写仍然生效。
+        assert_eq!(
+            ShellToolInvocation::normalize_windows_shell_command("cd /d D:\\proj"),
+            "Set-Location -LiteralPath 'D:\\proj'"
+        );
     }
 }

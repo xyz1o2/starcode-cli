@@ -29,11 +29,11 @@ impl ToolRegistry {
         let tools = self
             .all_known_tools
             .read()
-            .expect("tool registry lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let plugin_names = self
             .plugin_tool_names
             .read()
-            .expect("plugin tool names lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         Self {
             all_known_tools: RwLock::new(tools.clone()),
             plugin_tool_names: RwLock::new(plugin_names.clone()),
@@ -44,7 +44,10 @@ impl ToolRegistry {
     }
 
     pub fn register_tool(&self, tool: Arc<dyn BaseDeclarativeTool>) {
-        let mut map = self.all_known_tools.write().unwrap();
+        let mut map = self
+            .all_known_tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let name = tool.name().to_string();
         map.insert(name.clone(), tool);
         if let Ok(mut plugin_names) = self.plugin_tool_names.write() {
@@ -57,8 +60,14 @@ impl ToolRegistry {
     }
 
     pub fn sync_plugin_tools(&self, tools: Vec<Arc<dyn BaseDeclarativeTool>>) -> Vec<String> {
-        let mut map = self.all_known_tools.write().unwrap();
-        let mut plugin_names = self.plugin_tool_names.write().unwrap();
+        let mut map = self
+            .all_known_tools
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut plugin_names = self
+            .plugin_tool_names
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let mut skipped = Vec::new();
         let mut seen = HashSet::new();
 
@@ -128,7 +137,10 @@ impl ToolRegistry {
     /// Returns all registered tools as (name, description, parameter_schema) tuples
     /// Used by ToolSearchTool to search across all tools.
     pub fn get_all_tool_entries(&self) -> Vec<(String, String, serde_json::Value)> {
-        let map = self.all_known_tools.read().unwrap();
+        let map = self
+            .all_known_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         map.iter()
             .map(|(name, tool)| {
                 (
@@ -141,7 +153,10 @@ impl ToolRegistry {
     }
 
     pub fn get_tool(&self, name: &str) -> Option<Arc<dyn BaseDeclarativeTool>> {
-        let map = self.all_known_tools.read().unwrap();
+        let map = self
+            .all_known_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         map.get(name).cloned().or_else(|| {
             let canonical = canonical_tool_name(name);
             map.get(canonical.as_str()).cloned()
@@ -181,7 +196,10 @@ impl ToolRegistry {
             }
         }
 
-        let map = self.all_known_tools.read().unwrap();
+        let map = self
+            .all_known_tools
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut declarations = map
             .values()
             .map(|tool| {

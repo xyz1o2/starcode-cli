@@ -29,10 +29,15 @@ pub struct GitAutofixPrInvocation {
 
 impl ToolInvocation for GitAutofixPrInvocation {
     fn get_description(&self) -> String {
+        // 按字符边界截断：fix_prompt 是模型可控参数，第 50 字节可能落在中文中间，
+        // 直接 `&prompt[..min(50)]` 会 panic。`floor_char_boundary` 向下取到最近
+        // 的字符边界，ASCII 文本的行为与原来完全一致。
+        let fix_prompt = &self.params.fix_prompt;
+        let end = fix_prompt.floor_char_boundary(fix_prompt.len().min(50));
         format!(
             "Auto-fix PR #{}: {}",
             self.params.pr_number,
-            &self.params.fix_prompt[..self.params.fix_prompt.len().min(50)]
+            &fix_prompt[..end]
         )
     }
 
@@ -219,5 +224,46 @@ impl BaseDeclarativeTool for GitAutofixPrTool {
             config: self.config.clone(),
             params,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_description_truncates_on_char_boundary() {
+        let config = Arc::new(crate::core::config::Config::new(
+            crate::core::config::ConfigParameters::default(),
+        ));
+        let invocation = GitAutofixPrInvocation {
+            config,
+            params: GitAutofixPrParams {
+                pr_number: 7,
+                fix_prompt: "修复这个 PR 的编译错误".repeat(5),
+            },
+        };
+        let description = invocation.get_description();
+        assert!(description.starts_with("Auto-fix PR #7: 修复这个 PR"));
+        assert!(!description.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn get_description_keeps_ascii_prefix() {
+        let config = Arc::new(crate::core::config::Config::new(
+            crate::core::config::ConfigParameters::default(),
+        ));
+        let prompt = "b".repeat(80);
+        let invocation = GitAutofixPrInvocation {
+            config,
+            params: GitAutofixPrParams {
+                pr_number: 3,
+                fix_prompt: prompt.clone(),
+            },
+        };
+        assert_eq!(
+            invocation.get_description(),
+            format!("Auto-fix PR #3: {}", &prompt[..50])
+        );
     }
 }

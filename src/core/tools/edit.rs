@@ -146,8 +146,11 @@ pub fn escape_regex(s: &str) -> String {
 /// in `cat -n` format, and despite warnings, models occasionally include the
 /// `NN→` prefix in `old_string`. This auto-strips it as a safety net.
 pub fn strip_line_number_prefixes(s: &str) -> (String, bool) {
-    let re = regex::Regex::new(r"(?m)^\s*\d+→\s*").expect("valid regex: line number prefix");
-    let stripped = re.replace_all(s, "").to_string();
+    // 常量正则只编译一次：每次调用都 `Regex::new` 是 Edit/MultiEdit 失败重试路径上的热点。
+    static LINE_NUMBER_PREFIX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^\s*\d+→\s*").expect("valid regex: line number prefix")
+    });
+    let stripped = LINE_NUMBER_PREFIX.replace_all(s, "").to_string();
     let was_stripped = stripped != s;
     (stripped, was_stripped)
 }
@@ -2234,5 +2237,17 @@ mod tests {
     fn diagnosis_reports_unreadable_file_instead_of_panicking() {
         let d = diagnose_replace_failure("/nonexistent/starcode/does-not-exist.rs", "anything");
         assert!(d.contains("Could not read file"), "{}", d);
+    }
+
+    /// 回归：行号前缀剥离在多字节内容上不 panic，且重复调用结果一致（正则缓存）。
+    #[test]
+    fn strip_line_number_prefixes_handles_multibyte_lines() {
+        let input = "   45→中文内容\n   46→第二行";
+        let (stripped, was_stripped) = strip_line_number_prefixes(input);
+        assert!(was_stripped);
+        assert_eq!(stripped, "中文内容\n第二行");
+        let (again, was_stripped_again) = strip_line_number_prefixes(input);
+        assert_eq!(again, stripped);
+        assert!(was_stripped_again);
     }
 }

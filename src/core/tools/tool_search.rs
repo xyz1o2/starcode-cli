@@ -195,7 +195,10 @@ fn query_tokens(query: &str) -> Vec<String> {
 /// 凡是描述里带 "exact" 的工具全都得分 1.0，真实答案被淹在噪声里。
 /// 短 token（≤3 字符）必须落在词边界上才算命中。
 fn contains_word(haystack: &str, needle: &str) -> bool {
-    if needle.len() > 3 {
+    // 多字节 needle（中文单字 token 是 3 字节）不做词边界判断：下面按字符边界
+    // 步进，且 `haystack[..start]` / `haystack[end..]` 的切点必须落在字符边界上。
+    // 直接走子串包含，避免字节步进切在多字节字符中间 panic。
+    if needle.len() > 3 || !needle.is_ascii() {
         return haystack.contains(needle);
     }
     let mut from = 0usize;
@@ -217,8 +220,13 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        // 继续找下一个出现位置。
-        from = start + 1;
+        // 继续找下一个出现位置。needle 是 ASCII，start 落在字符边界，
+        // 步进按字符边界前进，不按字节 +1（多字节 haystack 会切在字符中间）。
+        from = haystack[start..]
+            .char_indices()
+            .nth(1)
+            .map(|(i, _)| start + i)
+            .unwrap_or(haystack.len());
         if from >= haystack.len() {
             break;
         }
@@ -1214,6 +1222,37 @@ mod tests {
         // 这正是 `mcp__exa__web_search_exa` 能被 "exa" 搜到的原因。
         assert!(contains_word("web_search_exa", "exa"));
         assert!(contains_word("mcp__exa__web_search_exa", "exa"));
+    }
+
+    /// 回归：多字节短 token（中文单字 3 字节）曾因按字节 +1 步进
+    /// 切在多字节字符中间而 panic。多字节 needle 直接走子串包含，不 panic。
+    #[test]
+    fn multibyte_tokens_never_panic_and_match_by_containment() {
+        assert!(contains_word("中文", "中"));
+        assert!(contains_word("中文字段", "中"));
+        assert!(contains_word("abc中x中", "中"));
+        assert!(!contains_word("abc", "中"));
+        assert!(contains_word("搜索文件内容", "文件"));
+        assert!(contains_word("😀😀😀", "😀"));
+        // ASCII 短 token 的单词边界语义保持不变。
+        assert!(!contains_word("exact", "exa"));
+        assert!(contains_word("exa search", "exa"));
+        assert!(contains_word("exa,search", "exa"));
+    }
+
+    /// 回归：中文 query 端到端检索不得 panic，且能命中描述里带中文的工具。
+    #[test]
+    fn chinese_query_ranks_matching_entries_without_panic() {
+        let entries = vec![
+            entry("Bash", "在终端执行命令，例如运行构建脚本或测试。"),
+            entry("Read", "读取文件内容，支持按行范围读取。"),
+            entry("Grep", "Search file contents with regex."),
+        ];
+        let hits = rank_entries(entries, "读取文件", 10);
+        assert_eq!(hits.first().map(|h| h.name.as_str()), Some("Read"));
+        // 单字中文 token 同样不得 panic。
+        let single = rank_entries(sample_entries(), "中", 10);
+        assert!(single.is_empty());
     }
 
     /// 回归：MCP server 名在工具名里（`mcp__exa__web_search_exa`），

@@ -265,9 +265,7 @@ pub fn spawn_project_map_prewarm(project_root: PathBuf) {
     let root_key = canonical_root.to_string_lossy().to_string();
 
     let should_spawn = {
-        let mut roots = prewarmed_roots()
-            .lock()
-            .expect("project map prewarm roots lock poisoned");
+        let mut roots = prewarmed_roots().lock().unwrap_or_else(|e| e.into_inner());
         roots.insert(root_key)
     };
     if !should_spawn {
@@ -899,7 +897,7 @@ fn prune_cache_entries(entries: &mut HashMap<String, ProjectMapCacheEntry>) {
 
 fn load_from_cache(cache_key: &str, root: &Path, ttl_secs: u64) -> Option<String> {
     {
-        let mut cache = map_cache().lock().expect("project map cache lock poisoned");
+        let mut cache = map_cache().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.get(cache_key) {
             if is_entry_fresh(entry, root, ttl_secs) {
                 return Some(entry.output.clone());
@@ -915,7 +913,7 @@ fn load_from_cache(cache_key: &str, root: &Path, ttl_secs: u64) -> Option<String
     let mut disk_cache = load_disk_cache(&disk_path);
     if let Some(entry) = disk_cache.entries.get(cache_key).cloned() {
         if is_entry_fresh(&entry, root, ttl_secs) {
-            let mut memory_cache = map_cache().lock().expect("project map cache lock poisoned");
+            let mut memory_cache = map_cache().lock().unwrap_or_else(|e| e.into_inner());
             memory_cache.insert(cache_key.to_string(), entry.clone());
             prune_cache_entries(&mut memory_cache);
             return Some(entry.output);
@@ -939,7 +937,7 @@ fn store_cache_entry(cache_key: &str, root: &Path, output: String) {
     let ttl_secs = resolved_cache_ttl_secs();
 
     {
-        let mut memory_cache = map_cache().lock().expect("project map cache lock poisoned");
+        let mut memory_cache = map_cache().lock().unwrap_or_else(|e| e.into_inner());
         memory_cache.insert(cache_key.to_string(), entry.clone());
         memory_cache.retain(|_, value| is_entry_fresh(value, root, ttl_secs));
         prune_cache_entries(&mut memory_cache);
