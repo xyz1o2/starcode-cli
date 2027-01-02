@@ -34,6 +34,11 @@ pub struct GitCommitAttributionInvocation {
 
 impl ToolInvocation for GitCommitAttributionInvocation {
     fn get_description(&self) -> String {
+        // 按字符边界截断：message 是模型可控参数，第 50 字节可能落在中文中间，
+        // 直接 `&msg[..min(50)]` 会 panic。`floor_char_boundary` 向下取到最近的
+        // 字符边界，ASCII 文本的行为与原来完全一致。
+        let message = &self.params.message;
+        let end = message.floor_char_boundary(message.len().min(50));
         format!(
             "Git commit with{} attribution: {}",
             if self.params.include_attribution {
@@ -41,7 +46,7 @@ impl ToolInvocation for GitCommitAttributionInvocation {
             } else {
                 "out"
             },
-            &self.params.message[..self.params.message.len().min(50)]
+            &message[..end]
         )
     }
 
@@ -150,5 +155,47 @@ impl BaseDeclarativeTool for GitCommitAttributionTool {
             config: self.config.clone(),
             params,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_description_truncates_on_char_boundary() {
+        let config = Arc::new(crate::core::config::Config::new(
+            crate::core::config::ConfigParameters::default(),
+        ));
+        let invocation = GitCommitAttributionInvocation {
+            config,
+            params: GitCommitAttributionParams {
+                // 中文每字 3 字节，第 50 字节会落在字符中间。
+                message: "修复工具层可触发的真实 panic".repeat(5),
+                include_attribution: true,
+            },
+        };
+        let description = invocation.get_description();
+        assert!(description.starts_with("Git commit with attribution: 修复工具层"));
+        assert!(!description.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn get_description_keeps_ascii_prefix() {
+        let config = Arc::new(crate::core::config::Config::new(
+            crate::core::config::ConfigParameters::default(),
+        ));
+        let message = "a".repeat(80);
+        let invocation = GitCommitAttributionInvocation {
+            config,
+            params: GitCommitAttributionParams {
+                message: message.clone(),
+                include_attribution: false,
+            },
+        };
+        assert_eq!(
+            invocation.get_description(),
+            format!("Git commit without attribution: {}", &message[..50])
+        );
     }
 }

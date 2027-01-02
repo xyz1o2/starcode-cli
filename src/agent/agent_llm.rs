@@ -111,6 +111,57 @@ fn chunk_has_model_output(chunk: &serde_json::Value) -> bool {
             })
 }
 
+/// 单次响应允许流式拼装的 tool call 数量上限。
+///
+/// OpenAI-style 流式 delta 的 `index` 是 `0..N` 的小整数。旧实现直接按
+/// 服务端给出的 `index` 用 `while tool_calls.len() <= index` 扩容，
+/// 一个异常大的 `index`（模型/provider 可控的 `u64`）就能把 `Vec` 撑到
+/// 几十亿元素并触发 OOM。超过上限的 delta 直接丢弃并记日志。
+const MAX_STREAMED_TOOL_CALLS: usize = 1024;
+
+/// 把一个流式 `tool_calls[]` delta 合并进已累积的 `tool_calls`。
+///
+/// 保留原有语义：按 `index` 扩容占位、非空 `id`/`name` 覆盖、
+/// `arguments` 追加。唯一的改动是 `index` 先做上限校验。
+fn apply_tool_call_delta(tool_calls: &mut Vec<StarToolCall>, tc: &serde_json::Value) {
+    let raw_index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+    let index = match usize::try_from(raw_index) {
+        Ok(index) if index < MAX_STREAMED_TOOL_CALLS => index,
+        _ => {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[AGENT] ignore streamed tool_call with out-of-range index {} (cap {})",
+                raw_index, MAX_STREAMED_TOOL_CALLS
+            ));
+            return;
+        }
+    };
+    while tool_calls.len() <= index {
+        tool_calls.push(StarToolCall {
+            id: String::new(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: String::new(),
+                arguments: String::new(),
+            },
+        });
+    }
+    if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
+        if !id.is_empty() {
+            tool_calls[index].id = id.to_string();
+        }
+    }
+    if let Some(func) = tc.get("function") {
+        if let Some(name) = func.get("name").and_then(|n| n.as_str()) {
+            if !name.is_empty() {
+                tool_calls[index].function.name = name.to_string();
+            }
+        }
+        if let Some(args) = func.get("arguments").and_then(|a| a.as_str()) {
+            tool_calls[index].function.arguments.push_str(args);
+        }
+    }
+}
+
 /// 思考片段可能被上游缓冲，缺少片段不能证明模型停止思考。
 /// 默认沿用流空闲超时，避免正文输出前额外施加更短的隐式截止时间。
 fn thinking_abort_grace(
@@ -576,39 +627,7 @@ impl Agent {
                                     delta.get("tool_calls").and_then(|t| t.as_array())
                                 {
                                     for tc in tc_array {
-                                        let index =
-                                            tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                                as usize;
-                                        while tool_calls.len() <= index {
-                                            tool_calls.push(StarToolCall {
-                                                id: String::new(),
-                                                call_type: "function".to_string(),
-                                                function: crate::types::StarToolCallFunction {
-                                                    name: String::new(),
-                                                    arguments: String::new(),
-                                                },
-                                            });
-                                        }
-                                        if let Some(id) = tc.get("id").and_then(|i| i.as_str()) {
-                                            if !id.is_empty() {
-                                                tool_calls[index].id = id.to_string();
-                                            }
-                                        }
-                                        if let Some(func) = tc.get("function") {
-                                            if let Some(name) =
-                                                func.get("name").and_then(|n| n.as_str())
-                                            {
-                                                if !name.is_empty() {
-                                                    tool_calls[index].function.name =
-                                                        name.to_string();
-                                                }
-                                            }
-                                            if let Some(args) =
-                                                func.get("arguments").and_then(|a| a.as_str())
-                                            {
-                                                tool_calls[index].function.arguments.push_str(args);
-                                            }
-                                        }
+                                        apply_tool_call_delta(&mut tool_calls, tc);
                                     }
                                 }
                             }
@@ -1909,5 +1928,80 @@ mod tests {
             src.contains("display budget reached"),
             "budget exhaustion must be reported as display suppression"
         );
+    }
+
+    #[test]
+    fn tool_call_delta_rejects_out_of_range_index_without_oom() {
+        use super::{apply_tool_call_delta, MAX_STREAMED_TOOL_CALLS};
+        let mut tool_calls = Vec::new();
+        // 超大 index 不得触发扩容循环（旧实现会 OOM）。
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": u64::MAX,
+                "function": {"name": "Bash", "arguments": "{}"}
+            }),
+        );
+        assert!(tool_calls.is_empty());
+        // 边界：cap - 1 合法，cap 本身越界。
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": MAX_STREAMED_TOOL_CALLS - 1,
+                "id": "call-last",
+                "function": {"name": "Read", "arguments": "{\"file_path\":\"a\"}"}
+            }),
+        );
+        assert_eq!(tool_calls.len(), MAX_STREAMED_TOOL_CALLS);
+        assert_eq!(tool_calls[MAX_STREAMED_TOOL_CALLS - 1].id, "call-last");
+        assert_eq!(
+            tool_calls[MAX_STREAMED_TOOL_CALLS - 1].function.name,
+            "Read"
+        );
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": MAX_STREAMED_TOOL_CALLS,
+                "function": {"name": "Bash"}
+            }),
+        );
+        assert_eq!(tool_calls.len(), MAX_STREAMED_TOOL_CALLS);
+    }
+
+    #[test]
+    fn tool_call_delta_preserves_indexed_accumulation_semantics() {
+        use super::apply_tool_call_delta;
+        let mut tool_calls = Vec::new();
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": 0,
+                "id": "call-1",
+                "function": {"name": "Bash", "arguments": "{\"command\":\"e"}
+            }),
+        );
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": 1,
+                "id": "call-2",
+                "function": {"name": "Read", "arguments": "{}"}
+            }),
+        );
+        apply_tool_call_delta(
+            &mut tool_calls,
+            &serde_json::json!({
+                "index": 0,
+                "function": {"arguments": "cho hi\"}"}
+            }),
+        );
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0].id, "call-1");
+        assert_eq!(tool_calls[0].function.name, "Bash");
+        assert_eq!(
+            tool_calls[0].function.arguments,
+            "{\"command\":\"echo hi\"}"
+        );
+        assert_eq!(tool_calls[1].id, "call-2");
     }
 }
