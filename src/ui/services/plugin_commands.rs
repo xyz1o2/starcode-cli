@@ -184,7 +184,10 @@ fn merge_candidates(
 pub(crate) fn poll(state: &mut ChatState) -> bool {
     let command_palette =
         state.is_palette_open() && matches!(state.palette_mode, PaletteMode::Command);
+    // 帮助弹窗同样展示运行时插件分节；空闲时（输入为空、面板未开）也必须
+    // 以当前目录为根刷新，否则候选在打开帮助前就已被清空，分节恒为空。
     let active = command_palette
+        || state.show_help
         || (!state.is_palette_open() && state.show_command_hints && state.input.starts_with('/'));
     let root = active.then(|| std::env::current_dir().ok()).flatten();
     let Some(candidates) = state.plugin_commands.update(root, Instant::now()) else {
@@ -209,6 +212,14 @@ pub(crate) fn invalidate_changed_root(state: &mut ChatState) {
 fn apply_candidates(state: &mut ChatState, candidates: Vec<PluginCommandCandidate>) {
     let command_palette =
         state.is_palette_open() && matches!(state.palette_mode, PaletteMode::Command);
+    // 帮助弹窗只消费候选快照：不刷新输入提示，也不改动行内/面板选择状态，
+    // 避免帮助打开期间的后台结果误触命令提示状态机。若输入提示本身仍活跃，
+    // 仍按原逻辑同步提示。
+    let inline_active = state.show_command_hints && state.input.starts_with('/');
+    if state.show_help && !command_palette && !inline_active {
+        state.plugin_commands.candidates = candidates;
+        return;
+    }
     let previous_inline = state
         .command_hints
         .get(state.selected_hint)
@@ -767,6 +778,45 @@ mod tests {
         assert!(state.input.is_empty());
         assert!(state.is_palette_open());
         assert!(state.plugin_commands.candidates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn help_popup_keeps_plugin_section_with_idle_input_and_clears_on_close() {
+        crate::core::i18n::reset_for_tests();
+        let fixture = DiskFixture::new();
+        fixture.register().await;
+        let mut state = ChatState::test_fixture();
+        assert!(state.input.is_empty());
+        assert!(!state.is_palette_open());
+        assert!(!state.show_command_hints);
+
+        // 空闲状态（输入框为空、面板未开）打开帮助：轮询应把 cwd 当作 active root。
+        state.show_help = true;
+        rescan(&mut state).await;
+        assert!(state
+            .plugin_commands
+            .candidates()
+            .iter()
+            .any(|candidate| candidate.name == "fixture-check"));
+        // 帮助弹窗的插件分节由 help_lines 生成；有候选时行数必须超过静态帮助，
+        // 滚动上限随候选增多而增大，证明分节确实进入了渲染行列表。
+        let static_max = crate::ui::components::help_popup::max_help_scroll(24, 100, &[]);
+        let plugin_max = crate::ui::components::help_popup::max_help_scroll(
+            24,
+            100,
+            state.plugin_commands.candidates(),
+        );
+        assert!(plugin_max > static_max);
+        assert!(state.plugin_commands.candidates().iter().any(|candidate| {
+            candidate.name == "fixture-check" && candidate.description.contains("Fixture metadata")
+        }));
+
+        // 关闭帮助后恢复原有「离开界面即取消」行为。
+        state.show_help = false;
+        assert!(poll(&mut state));
+        assert!(state.plugin_commands.candidates().is_empty());
+        assert!(state.plugin_commands.root.is_none());
+        assert!(state.plugin_commands.task.is_none());
     }
 
     #[tokio::test]

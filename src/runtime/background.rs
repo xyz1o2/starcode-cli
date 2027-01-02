@@ -109,6 +109,22 @@ impl GitStatusPacing {
     }
 }
 
+/// 全局唤醒信号：让 git 状态轮询立即重查（`/cd` 成功后调用）。
+///
+/// 稳态下轮询可能正睡在 15–30 秒间隔里；没有唤醒时切换目录后状态栏会长时间
+/// 空白。`Notify::notify_one` 在无等待者时会存一个许可，因此查询进行中或循环
+/// 尚未进入等待时发出的唤醒也不会丢失。
+fn git_status_refresh_notify() -> &'static tokio::sync::Notify {
+    static GIT_STATUS_REFRESH: std::sync::OnceLock<tokio::sync::Notify> =
+        std::sync::OnceLock::new();
+    GIT_STATUS_REFRESH.get_or_init(tokio::sync::Notify::new)
+}
+
+/// 请求 git 状态轮询立即唤醒。非阻塞，可在任意同步上下文调用。
+pub(crate) fn request_git_status_refresh() {
+    git_status_refresh_notify().notify_one();
+}
+
 /// 后台刷新当前目录及其独立子仓库，结果只经消息通道更新 UI。
 /// 非仓库是可恢复的空状态：保留轮询以支持 `/cd`、新建仓库和仓库删除。
 pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd: PathBuf) {
@@ -117,6 +133,7 @@ pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd:
             format_workspace_git_status, get_workspace_git_status,
         };
 
+        let notify = git_status_refresh_notify();
         let mut consecutive_errors = 0u32;
         let mut last_cwd = PathBuf::new();
         let mut pacing = GitStatusPacing::new();
@@ -125,6 +142,9 @@ pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd:
             if agent_tx.is_closed() {
                 return;
             }
+            // 在查询前创建并 pin：查询期间到达的 `/cd` 唤醒会存下许可并立即生效。
+            let notified = notify.notified();
+            tokio::pin!(notified);
             let cwd = crate::core::utils::paths::current_dir_cached().clone();
             if cwd != last_cwd {
                 consecutive_errors = 0;
@@ -168,7 +188,10 @@ pub fn spawn_git_status_loop(agent_tx: mpsc::Sender<AgentRequest>, _initial_cwd:
             {
                 return;
             }
-            tokio::time::sleep(decision.sleep).await;
+            tokio::select! {
+                _ = tokio::time::sleep(decision.sleep) => {}
+                _ = &mut notified => {}
+            }
         }
     });
 }
@@ -891,6 +914,35 @@ mod tests {
         assert_eq!(cleared.sleep, Duration::from_secs(5));
         // 再保持空串则不再重复推送。
         assert!(!pacing.decide(cwd, "", 0).send);
+    }
+
+    #[tokio::test]
+    async fn request_git_status_refresh_wakes_a_sleeping_waiter() {
+        let notify = git_status_refresh_notify();
+        // 先在无等待者时发出唤醒：Notify 会存一个许可，下一次等待应立即返回。
+        request_git_status_refresh();
+        let notified = notify.notified();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            let mut notified = std::pin::pin!(notified);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("sleep must not win"),
+                _ = &mut notified => {}
+            }
+        })
+        .await
+        .expect("stored permit must wake immediately");
+
+        // 查询进行中发出的唤醒同样保留许可，下一轮等待不睡满长间隔。
+        let mut notified = std::pin::pin!(notify.notified());
+        request_git_status_refresh();
+        tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("sleep must not win"),
+                _ = &mut notified => {}
+            }
+        })
+        .await
+        .expect("in-flight wake must be retained");
     }
 
     #[tokio::test]
