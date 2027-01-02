@@ -102,6 +102,88 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/test-keychain-macos.sh
 
+  # Linux 专属的 TUI 探针：scripts/test-*-tui.py（tmux + unshare 无路由网络命名空间）
+  # 与 scripts/test-early-input-pty.py（pty/termios）。脚本硬编码 /tmp、/usr/bin:/bin
+  # 与 tmux，只能在 Linux 运行；Windows/macOS 没有对应用例，故不放进 test 矩阵。
+  # 独立 job：与 test 矩阵并行，只在编译通过后运行，不拖慢三平台矩阵。
+  tui_python_probes:
+    name: TUI Python probes (Linux)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tui-python-probes
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cmake pkg-config build-essential tmux iproute2 util-linux python3
+          tmux -V
+          unshare --version
+          python3 --version
+          # Ubuntu 24.04 默认 kernel.apparmor_restrict_unprivileged_userns=1，会拦截
+          # 未配置 AppArmor profile 的 unshare --user；探针需要用户命名空间，先放开。
+          # 老 runner 没有该 sysctl 时失败，忽略即可。
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
+          unshare --user --map-root-user --net true && echo "unshare userns ok" || echo "::warning::unshare --user --net 不可用，三个 tmux 探针预计失败"
+
+      # 探针启动的是真实 TUI：只编译 debug binary，不跑 release 构建。
+      - name: Build debug binary
+        run: cargo build --locked --bin starcode-cli
+
+      # 注意 test-early-input-pty.py 的 argv 约定与其它三个不同：
+      #   python3 -I <script> <test-executable> <test-filter> [ctrl-c|paste]
+      # 它驱动 cargo test 生成的 lib 测试可执行文件，不是 starcode-cli。
+      # cargo test --no-run 会把测试可执行文件路径输出到 stderr；这里改用
+      # --message-format=json 精确取 `profile.test && target.kind == ["lib"]` 的
+      # executable，避免解析 cargo 输出格式。lib 目标名是 starcode_cli
+      # （Cargo.toml 无 [lib] 段，默认取包名 starcode-cli 并把 '-' 换成 '_'）。
+      # 解析不到时给出显式报错，避免空串导致 Path.resolve 抛 FileNotFoundError。
+      # 测试本体需要 STAR_CONFIG_DIR 指向工作树内临时目录，且不启日志、不连模型。
+      - name: Run TUI python probes
+        run: |
+          set -euo pipefail
+          export STAR_LOG_ENABLED=0
+          echo "::group::scripts/test-command-completion-tui.py"
+          python3 -I scripts/test-command-completion-tui.py target/debug/starcode-cli
+          echo "::endgroup::"
+          echo "::group::scripts/test-history-search-tui.py"
+          python3 -I scripts/test-history-search-tui.py target/debug/starcode-cli
+          echo "::endgroup::"
+          echo "::group::scripts/test-session-browser-tui.py"
+          python3 -I scripts/test-session-browser-tui.py target/debug/starcode-cli
+          echo "::endgroup::"
+          echo "::group::scripts/test-early-input-pty.py"
+          cargo test --locked --lib --no-run --message-format=json > /tmp/tui-probes-cargo-test.json
+          python3 -I - /tmp/tui-probes-cargo-test.json > /tmp/tui-probes-test-bin.txt <<'PY'
+          import json, sys
+          for line in open(sys.argv[1], encoding="utf-8"):
+              try:
+                  m = json.loads(line)
+              except Exception:
+                  continue
+              if (m.get("reason") == "compiler-artifact" and m.get("executable")
+                      and m.get("target", {}).get("kind") == ["lib"]
+                      and m.get("profile", {}).get("test")):
+                  print(m["executable"])
+          PY
+          TEST_BIN=$(tail -1 /tmp/tui-probes-test-bin.txt)
+          if [ -z "$TEST_BIN" ]; then
+            echo "::error::未找到 cargo test --no-run 输出的测试可执行文件路径"
+            exit 1
+          fi
+          export STAR_CONFIG_DIR="$PWD/.star-ci-tui-probe"
+          mkdir -p "$STAR_CONFIG_DIR"
+          python3 -I scripts/test-early-input-pty.py "$TEST_BIN" \
+            ui::app::early_input::tests::ctrl_c_exits_capture_process_and_restores_terminal ctrl-c
+          python3 -I scripts/test-early-input-pty.py "$TEST_BIN" \
+            ui::app::early_input::tests::bracketed_paste_is_preserved_during_startup paste
+          echo "::endgroup::"
+
   build:
     name: Build Release (${{ matrix.os }})
     needs: check
