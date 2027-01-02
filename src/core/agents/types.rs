@@ -519,21 +519,32 @@ impl SearchBreadth {
     /// 路径 chunk 里不含汉字，所以 `src/pipeline.rs`、`EXPLORER_BUDGET_VERY_THOROUGH`
     /// 这类内容不可能命中中文短语，也不需要再按 token 边界过滤。
     ///
-    /// 三类信号（与英文规则同构，宁可少误判也不让窄任务升档）：
+    /// 四类信号（与英文规则同构，宁可少误判也不让窄任务升档）：
     /// 1. 流程追踪强信号（单独出现即命中，对应英文 trace/flow/pipeline/walkthrough/end-to-end）：
-    ///    `全流程` / `全链路` / `全貌` / `端到端` / `调用链` / `调用关系` / `数据流` /
-    ///    `梳理` / `追踪` / `走查` / `通读` / `链路`；
-    /// 2. 广度限定词（对应英文 entire/whole/comprehensive/complete）：
+    ///    `全流程` / `全链路` / `全貌` / `端到端` / `调用链` / `调用关系` / `数据流`；
+    /// 2. 流程追踪弱信号（对应英文 trace/flow 的动词用法）：`梳理` / `追踪` / `走查` /
+    ///    `通读` / `链路` —— 单独出现不命中，必须满足其一：
+    ///    - 同时出现**强调查语境词**（流程/子系统/数据流/入口/项目/仓库/代码库/体系/架构/
+    ///      审计/调研/调查/排查）或 ≥2 个路径 chunk；
+    ///    - 或同时出现 ≥2 个不同的弱信号（如「梳理……链路」表示跨环节梳理）。
+    ///    因此「梳理一下 src/auth.rs 的 login 逻辑」「追踪这个函数的调用者」「通读这个文件」
+    ///    「查一下这个模块的链路」这类单文件窄任务只有单个弱信号，不命中；
+    ///    注意这里刻意不复用下方 `CONTEXT`：`调用`/`模块` 以及弱信号词自身都太泛，
+    ///    会把「追踪这个函数的调用者」「这个模块的链路」误判成宽范围；
+    /// 3. 广度限定词（对应英文 entire/whole/comprehensive/complete）：
     ///    `整个` / `整体` / `全部` / `完整` / `全面` / `所有` / `全量` / `全体` / `網羅的` /
     ///    `包括的` 必须同时出现「调查语境词」（流程/模块/子系统/调用/数据流/链路/梳理/追踪/
     ///    走查/通读/审计/调研/调查/排查/分析/入口/项目/仓库/代码库/组件/体系/架构）或
     ///    ≥2 个路径 chunk 才命中 —— 「列出全部函数名」「读整个文件」「整体测试」这类窄任务
     ///    只有限定词、没有调查语境，不命中；
-    /// 3. 枚举类限定词 `逐行` / `逐个` / `逐一` / `每一处` / `每一个`：必须伴随流程/结构语境
+    /// 4. 枚举类限定词 `逐行` / `逐个` / `逐一` / `每一处` / `每一个`：必须伴随流程/结构语境
     ///    （流程/模块/子系统/调用/数据流/链路/梳理/追踪/走查/通读/入口）或 ≥2 个路径 chunk，
     ///    单独的「逐行分析这个函数」「逐一检查警告」不命中；
-    /// 4. 调查/审计类 `审计` / `審計` / `调研` / `调查` / `調查` / `排查` / `分析` / `監査` /
+    /// 5. 调查/审计类 `审计` / `審計` / `调研` / `调查` / `調查` / `排查` / `分析` / `監査` /
     ///    `調査`：与英文 investigate/audit 一致，必须伴随 ≥2 个路径 chunk。
+    ///
+    /// 注意：强信号里不含 `链路`/`梳理`/`追踪`，避免「查一下这个模块的链路」这类单文件
+    /// 任务被无门槛升到 VeryThorough；宽范围措辞仍由 `全链路`/`调用链`/`调用关系` 等覆盖。
     fn is_broad_scope_text_zh(text: &str, path_like: usize) -> bool {
         const FLOW_STRONG: &[&str] = &[
             "全流程",
@@ -543,11 +554,24 @@ impl SearchBreadth {
             "调用链",
             "调用关系",
             "数据流",
-            "梳理",
-            "追踪",
-            "走查",
-            "通读",
-            "链路",
+        ];
+        // 弱信号：单独出现不命中，需强调查语境或 ≥2 路径 chunk 或 ≥2 个弱信号。
+        const FLOW_WEAK: &[&str] = &["梳理", "追踪", "走查", "通读", "链路"];
+        // 弱信号可搭配的强调查语境词（不含 `调用`/`模块`/弱信号词自身等泛词）。
+        const WEAK_CONTEXT: &[&str] = &[
+            "流程",
+            "子系统",
+            "数据流",
+            "入口",
+            "项目",
+            "仓库",
+            "代码库",
+            "体系",
+            "架构",
+            "审计",
+            "调研",
+            "调查",
+            "排查",
         ];
         const BREADTH: &[&str] = &[
             "整个",
@@ -607,6 +631,15 @@ impl SearchBreadth {
         let has_any = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
 
         if has_any(FLOW_STRONG) {
+            return true;
+        }
+        // 弱信号单独出现不命中，必须满足其一：
+        // - 同时出现强调查语境词（WEAK_CONTEXT）或 ≥2 个路径 chunk；
+        // - 或同时出现 ≥2 个不同的弱信号（「梳理……链路」表示跨环节梳理）。
+        // 这样「梳理一下 src/auth.rs 的 login 逻辑」「追踪这个函数的调用者」「通读这个文件」
+        // 「查一下这个模块的链路」这类单文件窄任务不会升档。
+        let weak_hits = FLOW_WEAK.iter().filter(|n| text.contains(**n)).count();
+        if weak_hits > 0 && (has_any(WEAK_CONTEXT) || path_like >= 2 || weak_hits >= 2) {
             return true;
         }
         if has_any(BREADTH) && (has_any(CONTEXT) || path_like >= 2) {
@@ -1005,6 +1038,40 @@ mod tests {
             SearchBreadth::from_scope_text("very thorough: 找出定义"),
             Some(SearchBreadth::VeryThorough)
         );
+    }
+
+    /// 中文弱信号词（梳理/追踪/走查/通读/链路）必须伴随调查语境或 ≥2 个路径 chunk，
+    /// 不能把单文件窄任务无门槛升到 VeryThorough。
+    #[test]
+    fn chinese_weak_flow_signals_do_not_upgrade_narrow_tasks() {
+        for text in [
+            "梳理一下 src/auth.rs 的 login 逻辑",
+            "梳理一下 src/auth.rs 的 login 函数",
+            "追踪这个函数的调用者",
+            "通读这个文件",
+            "走查一下这个函数",
+            "查一下 src/auth.rs 的链路",
+        ] {
+            let parsed = SearchBreadth::from_scope_text(text);
+            assert!(
+                parsed.is_none(),
+                "{text:?} 是单文件窄任务，不应被判为 VeryThorough（实际 {parsed:?}）"
+            );
+        }
+        // 弱信号 + 调查语境 / 多路径仍命中。
+        for text in [
+            "梳理这个项目从入口到工具执行的全流程",
+            "追踪整个项目的调用链路",
+            "梳理工具路由与权限检查的链路",
+            "追踪 src/llm/ 和 src/core/tools/ 之间的调用",
+            "通读整个 agent 循环，给出架构总结",
+        ] {
+            assert_eq!(
+                SearchBreadth::from_scope_text(text),
+                Some(SearchBreadth::VeryThorough),
+                "{text:?} 带调查语境/多路径，应解析为 VeryThorough"
+            );
+        }
     }
 }
 
