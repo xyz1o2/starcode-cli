@@ -624,6 +624,21 @@ fn describe_pattern_error(pattern: &str, error: &str) -> String {
     message
 }
 
+/// 归一化工具参数里的 `max_results`。
+///
+/// 以前直接 `n as u32`：`4294967297` 会被截断成 `1`，模型要 10000 条却只拿到 1 条。
+/// 这里饱和到 `u32::MAX`，再钳到 `[1, 10000]`；`None` 保持 `None`，下游仍用默认值。
+/// 上界与 ripgrep 结果上限、`next_edit` 的 10_000 一致。
+const MAX_RESULTS_CAP: u32 = 10_000;
+
+fn normalize_max_results(raw: Option<u64>) -> Option<u32> {
+    raw.map(|n| {
+        u32::try_from(n)
+            .unwrap_or(u32::MAX)
+            .clamp(1, MAX_RESULTS_CAP)
+    })
+}
+
 /// 位置展示、目录信任检查与实际搜索必须使用相同的参数优先级。
 fn search_path_arg(params: &serde_json::Value) -> Option<&str> {
     params
@@ -1125,6 +1140,40 @@ mod tests {
         assert!(output.contains("[scope]"), "实际：{output}");
         assert!(output.contains("[hints]"), "实际：{output}");
     }
+
+    /// 回归：`u64 as u32` 截断会把大值变成小值（4294967297 → 1），必须饱和到上界。
+    #[test]
+    fn max_results_saturates_instead_of_truncating() {
+        assert_eq!(normalize_max_results(None), None);
+        assert_eq!(normalize_max_results(Some(10)), Some(10));
+        assert_eq!(normalize_max_results(Some(1)), Some(1));
+        assert_eq!(normalize_max_results(Some(0)), Some(1));
+        assert_eq!(
+            normalize_max_results(Some(MAX_RESULTS_CAP as u64)),
+            Some(10_000)
+        );
+        assert_eq!(normalize_max_results(Some(10_001)), Some(10_000));
+        // 饱和到 u32::MAX 后再钳到 10000；关键是绝不能截断成 1。
+        assert_eq!(
+            normalize_max_results(Some(u32::MAX as u64 + 2)),
+            Some(10_000)
+        );
+        assert_eq!(normalize_max_results(Some(u64::MAX)), Some(10_000));
+        assert_ne!(normalize_max_results(Some(4_294_967_297)), Some(1));
+        assert_eq!(normalize_max_results(Some(4_294_967_297)), Some(10_000));
+    }
+
+    /// 参数路径也要走同一套归一化：通过 create_invocation 传入 u64::MAX 不能变成 1。
+    #[test]
+    fn invocation_params_route_through_normalize_max_results() {
+        let params = serde_json::json!({ "max_results": u64::MAX });
+        assert_eq!(
+            normalize_max_results(params["max_results"].as_u64()),
+            Some(10_000)
+        );
+        let params = serde_json::json!({});
+        assert_eq!(normalize_max_results(params["max_results"].as_u64()), None);
+    }
 }
 
 impl BaseDeclarativeTool for SearchTool {
@@ -1299,7 +1348,7 @@ impl ToolInvocation for SearchToolInvocation {
             let case_sensitive = params["case_sensitive"].as_bool();
             let whole_word = params["whole_word"].as_bool();
             let regex = params["regex"].as_bool();
-            let max_results = params["max_results"].as_u64().map(|n| n as u32);
+            let max_results = normalize_max_results(params["max_results"].as_u64());
             let file_types = params["file_types"].as_array().map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))

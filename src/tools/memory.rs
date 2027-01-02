@@ -67,10 +67,27 @@ impl MemoryTool {
                     .as_ref()
                     .ok_or("Content required for save action")?;
                 let _guard = crate::core::memory::memory_markdown_io_lock().lock().await;
-                let mut current_content = if path.exists() {
-                    fs::read_to_string(&path).await.unwrap_or_default()
-                } else {
-                    String::new()
+                // 读失败不能当成空文件：随后原子写会用仅含新条目的内容覆盖，静默丢掉
+                // 原有记忆。只有「确实不存在」才走首次创建路径；其余错误原样返回。
+                let mut current_content = match fs::read_to_string(&path).await {
+                    Ok(content) => content,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // 读到 NotFound 有两种可能：文件不存在（首次创建），或路径是
+                        // 悬空符号链接（原子写会把链接替换成普通文件）。后者不能静默覆盖。
+                        match fs::symlink_metadata(&path).await {
+                            Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                                String::new()
+                            }
+                            _ => {
+                                return Err(
+                                    format!("Failed to read existing memory file: {}", err).into()
+                                )
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Err(format!("Failed to read existing memory file: {}", err).into())
+                    }
                 };
 
                 if !current_content.is_empty() && !current_content.ends_with('\n') {
@@ -176,6 +193,7 @@ impl ToolInvocation for MemoryToolInvocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn memory_file_path_uses_the_bound_working_directory() {
@@ -184,6 +202,129 @@ mod tests {
             tool.memory_file_path(),
             PathBuf::from("/tmp/subagent-worktree/.star/memory.md")
         );
+    }
+
+    /// 进程级环境变量的 RAII 恢复，保证 panic 时也不会污染后续测试。
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// 工作树内的临时目录（`target/` 已被 gitignore），不落到系统临时目录。
+    /// 自带 `.git` 标记，保证 `resolve_project_root` 停在该目录而不是上溯到工作树根。
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("memory-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        dir
+    }
+
+    /// 绑定到独立目录的 MemoryTool：`resolve_project_root` 若找不到 `.git`/`.star`
+    /// 会返回传入目录本身，因此 memory.md 落在 `<dir>/.star/memory.md`。
+    fn isolated_tool(dir: &Path) -> (MemoryTool, PathBuf) {
+        let tool = MemoryTool::with_base_dir(dir.to_path_buf());
+        let path = tool.memory_file_path();
+        (tool, path)
+    }
+
+    /// 回归：memory.md 不存在时 save 仍正常创建文件并写入条目。
+    ///
+    /// 以前读失败走 `unwrap_or_default()` 会把既有内容当空文件覆盖；现在只有
+    /// NotFound 才走创建路径，这条测试守住「首次创建」行为不回归。
+    #[tokio::test]
+    async fn save_creates_memory_file_when_missing() {
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+        let dir = test_temp_dir("create");
+        let (tool, path) = isolated_tool(&dir);
+        assert!(!path.exists());
+
+        let params = MemoryParams {
+            action: "save".to_string(),
+            content: Some("first fact".to_string()),
+            query: None,
+        };
+        let result = tool.execute_memory_op(&params).await.unwrap();
+        assert!(result.error.is_none());
+        assert!(result.output.contains("Memory saved to"));
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("- "));
+        assert!(content.ends_with("first fact\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 既有文件内容必须保留，新条目追加在末尾。
+    #[tokio::test]
+    async fn save_appends_to_existing_memory_file() {
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+        let dir = test_temp_dir("append");
+        let (tool, path) = isolated_tool(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "- [2024-01-01 00:00:00] old fact\n").unwrap();
+
+        let params = MemoryParams {
+            action: "save".to_string(),
+            content: Some("new fact".to_string()),
+            query: None,
+        };
+        let result = tool.execute_memory_op(&params).await.unwrap();
+        assert!(result.error.is_none());
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("- [2024-01-01 00:00:00] old fact\n"));
+        assert!(content.ends_with("new fact\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：memory.md 存在但读失败时必须报错且不能覆盖原文件。
+    ///
+    /// 用「memory.md 是目录」在 Windows 与 Unix 上都能稳定触发非 NotFound 的读失败
+    /// （EISDIR / ERROR_ACCESS_DENIED），不依赖权限位（Windows 上 chmod 000 仍可读）。
+    #[tokio::test]
+    async fn save_refuses_to_overwrite_unreadable_memory_file() {
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+        let dir = test_temp_dir("unreadable");
+        let (tool, path) = isolated_tool(&dir);
+        // 让 memory.md 成为目录：read_to_string 失败，且不是 NotFound。
+        std::fs::create_dir_all(&path).unwrap();
+
+        let params = MemoryParams {
+            action: "save".to_string(),
+            content: Some("should not overwrite".to_string()),
+            query: None,
+        };
+        let err = tool.execute_memory_op(&params).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Failed to read existing memory file"),
+            "unexpected error: {err}"
+        );
+        // 目录必须原样保留，没有被替换成文件。
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

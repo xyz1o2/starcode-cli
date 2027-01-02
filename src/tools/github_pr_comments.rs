@@ -287,12 +287,37 @@ async fn resolve_repo_pr(
     Ok((repo_name.0, repo_name.1, pr, pr_view.head_ref_name))
 }
 
+/// owner/repo 单段允许的字符：GitHub 的 owner 与仓库名都只接受 `[A-Za-z0-9_.-]`。
+const REPO_SEGMENT_MAX_LEN: usize = 100;
+
+/// 校验 owner 或 repo 的单段：
+/// - 非空、长度不超过 100（按字节，合法字符均为 ASCII）；
+/// - 只含 `[A-Za-z0-9_.-]`，因此 `/`、`?`、`#`、`%`、空格与控制字符都会被拒；
+/// - 不能是 `.` 或 `..`，否则 `repos/x/../..` 会被 `gh api` 当成路径穿越。
+fn validate_repo_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg.len() > REPO_SEGMENT_MAX_LEN {
+        return false;
+    }
+    if seg == "." || seg == ".." {
+        return false;
+    }
+    seg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 fn parse_owner_repo(s: &str) -> Result<(String, String), String> {
     let s = s.trim();
     let parts: Vec<&str> = s.split('/').collect();
     if parts.len() != 2 {
         return Err(format!(
             "invalid repo format '{}', expected 'owner/repo'",
+            s
+        ));
+    }
+    if !validate_repo_segment(parts[0]) || !validate_repo_segment(parts[1]) {
+        return Err(format!(
+            "invalid repo format '{}', repo must match owner/name with [A-Za-z0-9_.-] \
+             and neither segment may be '.' or '..'",
             s
         ));
     }
@@ -419,4 +444,67 @@ fn print_review_comment(out: &mut String, c: &GhReviewComment, depth: usize) {
         out.push_str(&format!("{}  > {}\n", indent, l));
     }
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_owner_repo_accepts_valid_owner_and_repo() {
+        assert_eq!(
+            parse_owner_repo("owner/repo"),
+            Ok(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            parse_owner_repo("own-er/re.po_1"),
+            Ok(("own-er".to_string(), "re.po_1".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_owner_repo_rejects_path_traversal_and_control_chars() {
+        for input in [
+            "x/../../user",
+            "x/..",
+            "../x",
+            "x/.",
+            "./x",
+            "x/repo?x=1",
+            "x/repo#a",
+            "x/repo%2f",
+            "x/repo name",
+            // 首尾空白会被整体 trim 掉，这里用段内控制字符证明校验不放过它。
+            "x/re\npo",
+            "x/re\tpo",
+            "x/",
+            "/x",
+            "",
+            "a/b/c",
+        ] {
+            assert!(
+                parse_owner_repo(input).is_err(),
+                "should reject {input:?}: {:?}",
+                parse_owner_repo(input)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_owner_repo_rejects_segments_longer_than_limit() {
+        let long = "a".repeat(REPO_SEGMENT_MAX_LEN + 1);
+        assert!(parse_owner_repo(&format!("x/{long}")).is_err());
+        let max = "a".repeat(REPO_SEGMENT_MAX_LEN);
+        assert!(parse_owner_repo(&format!("x/{max}")).is_ok());
+    }
+
+    #[test]
+    fn validate_repo_segment_matches_allowed_char_set() {
+        for ok in ["owner", "own-er", "re.po_1", "A0", "x"] {
+            assert!(validate_repo_segment(ok), "should accept {ok:?}");
+        }
+        for bad in ["", ".", "..", "a/b", "a?b", "a#b", "a%b", "a b", "a\nb"] {
+            assert!(!validate_repo_segment(bad), "should reject {bad:?}");
+        }
+    }
 }
