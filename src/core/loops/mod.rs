@@ -597,6 +597,8 @@ pub(crate) async fn load_goal_loop_store(project_root: &Path) -> Result<GoalLoop
     serde_json::from_str(&content).map_err(|e| format!("Failed to parse {}: {}", path.display(), e))
 }
 
+/// 原子替换 goal loop 存储：临时文件 + fsync + rename，失败不会留下半份 JSON。
+/// 调用方需自行持有 [`LOOP_STORE_LOCK`] 串行化读改写。
 pub(crate) async fn save_goal_loop_store(
     project_root: &Path,
     store: &GoalLoopStore,
@@ -604,12 +606,22 @@ pub(crate) async fn save_goal_loop_store(
     let path = goal_loops_file_path(project_root);
     ensure_parent_dir(&path).await?;
 
-    let content = serde_json::to_string_pretty(store)
+    let content = serde_json::to_vec_pretty(store)
         .map_err(|e| format!("Failed to serialize goal loop store: {}", e))?;
 
-    tokio::fs::write(&path, content)
-        .await
-        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let write = || -> std::io::Result<()> {
+            let mut temporary = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            temporary.write_all(&content)?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(&path).map_err(|error| error.error)?;
+            Ok(())
+        };
+        write().map_err(|error| format!("Failed to write {}: {}", path.display(), error))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub async fn list_goal_loops(project_root: &Path) -> Result<Vec<GoalLoopTask>, String> {
@@ -633,20 +645,23 @@ pub async fn add_goal_loop(
     if goal_id.trim().is_empty() {
         return Err("goal_id cannot be empty".to_string());
     }
-    if interval_minutes == 0 {
-        return Err("interval_minutes must be greater than 0".to_string());
-    }
+    // 与普通 loop 同一套间隔校验：拒绝 0、`as i64` 变负和 `*60` 溢出。
+    let interval_secs = interval_seconds(interval_minutes)?;
     if max_iterations == 0 {
         return Err("max_iterations must be greater than 0".to_string());
     }
 
+    let _guard = LOOP_STORE_LOCK.lock().await;
     let mut store = load_goal_loop_store(project_root).await?;
     if store.tasks.iter().any(|t| t.name == name) {
         return Err(format!("goal loop '{}' already exists", name));
     }
 
     let now = Utc::now().timestamp();
-    let interval_secs = (interval_minutes as i64).saturating_mul(60);
+    // 不用 saturating_add：钳到 i64::MAX 的 next_run_at 永远不会到期。
+    let next_run_at = now
+        .checked_add(interval_secs)
+        .ok_or_else(|| crate::core::i18n::t1("cmd.loop.invalid_interval"))?;
 
     let task = GoalLoopTask {
         name,
@@ -659,7 +674,7 @@ pub async fn add_goal_loop(
         finished: false,
         finish_reason: None,
         last_run_at: None,
-        next_run_at: now.saturating_add(interval_secs),
+        next_run_at,
         created_at: now,
         updated_at: now,
     };
@@ -671,6 +686,7 @@ pub async fn add_goal_loop(
 }
 
 pub async fn remove_goal_loop(project_root: &Path, name: &str) -> Result<bool, String> {
+    let _guard = LOOP_STORE_LOCK.lock().await;
     let mut store = load_goal_loop_store(project_root).await?;
     let before = store.tasks.len();
     store.tasks.retain(|t| t.name != name);
@@ -683,41 +699,33 @@ pub async fn remove_goal_loop(project_root: &Path, name: &str) -> Result<bool, S
     Ok(true)
 }
 
-/// 读取 `.star/goals.json` 里某个 goal 的状态快照；文件或该 goal 不存在时返回 `None`。
-async fn load_goal_snapshot(
+/// 一次读取 `.star/goals.json` 并解析成列表；文件不存在或为空时返回空列表。
+async fn load_goals_snapshot(
     project_root: &Path,
-    goal_id: &str,
-) -> Result<Option<crate::core::goal_tracking::Goal>, String> {
+) -> Result<Vec<crate::core::goal_tracking::Goal>, String> {
     let path = crate::core::goal_tracking::persistence::project_goals_path(project_root);
     if !path.exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let content = tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
 
-    let goals: Vec<crate::core::goal_tracking::Goal> = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse {}: {}", path.display(), e))?;
+    if content.trim().is_empty() {
+        return Ok(Vec::new());
+    }
 
-    Ok(goals.into_iter().find(|g| g.id == goal_id))
+    serde_json::from_str(&content).map_err(|e| format!("Failed to parse {}: {}", path.display(), e))
 }
 
 /// 生成某一轮要发给 agent 的目标上下文；goal 已不存在时返回 `None`。
 pub async fn goal_prompt_for(project_root: &Path, goal_id: &str) -> Result<Option<String>, String> {
-    Ok(load_goal_snapshot(project_root, goal_id)
+    Ok(load_goals_snapshot(project_root)
         .await?
+        .into_iter()
+        .find(|g| g.id == goal_id)
         .map(|goal| crate::core::goal_tracking::GoalPrompts::new().generate_goal_prompt(&goal)))
-}
-
-/// 从 goals.json 读出 goal 的当前状态（找不到 → `None`）。
-async fn goal_status_snapshot(
-    project_root: &Path,
-    goal_id: &str,
-) -> Result<Option<crate::core::goal_tracking::GoalStatus>, String> {
-    Ok(load_goal_snapshot(project_root, goal_id)
-        .await?
-        .map(|g| g.status))
 }
 
 /// 收口一个 task：仅在内存里标记 finished 与原因，落盘交给调用方统一处理。
@@ -727,10 +735,19 @@ fn finish_task(task: &mut GoalLoopTask, now_ts: i64, reason: &str) {
     task.updated_at = now_ts;
 }
 
+/// 调度判定所需的 goal 快照：只保留收口与状态行需要的字段。
+struct GoalSnapshot {
+    id: String,
+    status: crate::core::goal_tracking::GoalStatus,
+    title: String,
+}
+
 /// 到期收集。调度语义与 [`tick_and_collect_due_tasks`] 一致（过期太久跳过后重排，
-/// 不补跑错过的轮次），额外的 goal-loop 收口逻辑：
+/// 不补跑错过的轮次，非法旧间隔停用），额外的 goal-loop 收口逻辑：
 ///   - goal Completed / Cancelled → finished（不触发本轮）
 ///   - goal 在 goals.json 里查不到 → finished(`goal_missing`)
+///   - 间隔非法（`as i64` 变负或 `*60` 溢出）→ finished(`invalid_interval`)
+///   - next_run_at 无法推出未来时间 → finished(`invalid_schedule`)
 ///   - 本轮触发后 `iterations_run` 已达 `max_iterations` → finished(`max_iterations`)
 ///
 /// 返回本轮到期待触发的任务（含最新的 `iterations_run`）。
@@ -740,7 +757,20 @@ pub async fn tick_and_collect_due_goal_loops(
 ) -> Result<Vec<GoalLoopTask>, String> {
     use crate::core::goal_tracking::GoalStatus;
 
+    let _guard = LOOP_STORE_LOCK.lock().await;
     let mut store = load_goal_loop_store(project_root).await?;
+
+    // goals.json 与 loop 存储无关，先读出快照，避免持锁期间反复做磁盘 IO。
+    let goals: Vec<GoalSnapshot> = load_goals_snapshot(project_root)
+        .await?
+        .into_iter()
+        .map(|goal| GoalSnapshot {
+            id: goal.id,
+            status: goal.status,
+            title: goal.title,
+        })
+        .collect();
+
     let mut due = Vec::new();
     let mut dirty = false;
 
@@ -749,24 +779,29 @@ pub async fn tick_and_collect_due_goal_loops(
             continue;
         }
 
-        match goal_status_snapshot(project_root, &task.goal_id).await? {
+        // 非法旧间隔或时间上界不能卡死整个调度器：直接收口而不是逐次补跑。
+        let interval = interval_seconds(task.interval_minutes).ok();
+        let next =
+            interval.and_then(|seconds| next_scheduled_time(task.next_run_at, now_ts, seconds));
+
+        let Some(goal) = goals.iter().find(|goal| goal.id == task.goal_id) else {
             // goal 已经不在了（被 `/goal rm` 删掉）——循环没法再推进，收口。
-            None => {
-                finish_task(task, now_ts, "goal_missing");
-                dirty = true;
-                continue;
-            }
-            Some(status) if status == GoalStatus::Completed => {
+            finish_task(task, now_ts, "goal_missing");
+            dirty = true;
+            continue;
+        };
+        match goal.status {
+            GoalStatus::Completed => {
                 finish_task(task, now_ts, "goal_completed");
                 dirty = true;
                 continue;
             }
-            Some(status) if status == GoalStatus::Cancelled => {
+            GoalStatus::Cancelled => {
                 finish_task(task, now_ts, "goal_cancelled");
                 dirty = true;
                 continue;
             }
-            Some(_) => {}
+            GoalStatus::InProgress | GoalStatus::Paused => {}
         }
 
         // 迭代数用尽：不再触发，直接收口。
@@ -776,45 +811,44 @@ pub async fn tick_and_collect_due_goal_loops(
             continue;
         }
 
-        // 状态行是快照，不复述过期字段。
-        task.goal_title = load_goal_snapshot(project_root, &task.goal_id)
-            .await?
-            .map(|g| g.title)
-            .unwrap_or_else(|| task.goal_title.clone());
-
-        let interval_secs = (task.interval_minutes as i64).saturating_mul(60);
-
-        // If next_run_at is far in the past (e.g., session resume after hours),
-        // skip missed executions and just schedule the next one.
-        let elapsed = now_ts.saturating_sub(task.next_run_at);
-        if elapsed > interval_secs * 2 {
-            let mut next_run = task.next_run_at;
-            while next_run <= now_ts {
-                next_run = next_run.saturating_add(interval_secs);
-            }
-            task.next_run_at = next_run;
-            task.updated_at = now_ts;
+        let (Some(interval_secs), Some(next)) = (interval, next) else {
+            let reason = if interval.is_none() {
+                "invalid_interval"
+            } else {
+                "invalid_schedule"
+            };
+            finish_task(task, now_ts, reason);
             dirty = true;
+            continue;
+        };
+
+        // 状态行是快照，不复述过期字段。
+        if task.goal_title != goal.title {
+            task.goal_title = goal.title.clone();
+            dirty = true;
+        }
+
+        if task.next_run_at > now_ts {
             continue;
         }
 
-        if task.next_run_at <= now_ts {
-            let mut next_run = task.next_run_at;
-            while next_run <= now_ts {
-                next_run = next_run.saturating_add(interval_secs);
-            }
+        // 重启后不补跑积压；最多允许迟到两个周期，并保持原有节拍。
+        // 用 i128 比较，避免 `interval_secs * 2` 在 debug 构建溢出 panic。
+        let elapsed = i128::from(now_ts) - i128::from(task.next_run_at);
+        let should_run = elapsed <= i128::from(interval_secs) * 2;
+        task.next_run_at = next;
+        task.updated_at = now_ts;
+        dirty = true;
 
+        if should_run {
             task.last_run_at = Some(now_ts);
-            task.next_run_at = next_run;
             task.iterations_run = task.iterations_run.saturating_add(1);
-            task.updated_at = now_ts;
             due.push(task.clone());
 
             // 已经是最后一轮：照常触发本轮，之后自动收口，下个 tick 不会再跑。
             if task.iterations_run >= task.max_iterations {
                 finish_task(task, now_ts, "max_iterations");
             }
-            dirty = true;
         }
     }
 
@@ -823,4 +857,252 @@ pub async fn tick_and_collect_due_goal_loops(
     }
 
     Ok(due)
+}
+
+#[cfg(test)]
+mod goal_loop_tests {
+    use super::*;
+
+    fn goal_loop_task(name: &str, minutes: u64, next_run_at: i64) -> GoalLoopTask {
+        GoalLoopTask {
+            name: name.into(),
+            goal_id: "goal-1".into(),
+            goal_title: "Ship it".into(),
+            interval_minutes: minutes,
+            max_iterations: 5,
+            iterations_run: 0,
+            enabled: true,
+            finished: false,
+            finish_reason: None,
+            last_run_at: None,
+            next_run_at,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    async fn seed_goal_loop_store(dir: &Path, tasks: Vec<GoalLoopTask>) {
+        save_goal_loop_store(dir, &GoalLoopStore { tasks })
+            .await
+            .unwrap();
+    }
+
+    fn seed_active_goal(dir: &Path, id: &str, title: &str) {
+        let path = crate::core::goal_tracking::persistence::project_goals_path(dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let goal = serde_json::json!([{
+            "id": id,
+            "title": title,
+            "description": null,
+            "status": "InProgress",
+            "priority": "Medium",
+            "created_at": 0,
+            "updated_at": 0,
+            "completed_at": null,
+            "sub_goals": [],
+            "tags": [],
+            "progress": 0,
+            "parent_id": null,
+            "deadline": null,
+            "milestones": []
+        }]);
+        std::fs::write(&path, serde_json::to_string(&goal).unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn goal_loop_add_rejects_out_of_range_intervals_without_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        for minutes in [
+            0,
+            u64::MAX,
+            1u64 << 63,
+            i64::MAX as u64 / 60 + 1,
+            i64::MAX as u64 / 60,
+        ] {
+            assert!(add_goal_loop(
+                dir.path(),
+                "bad".into(),
+                "goal-1".into(),
+                "Ship it".into(),
+                minutes,
+                3,
+            )
+            .await
+            .is_err());
+        }
+        assert!(!goal_loops_file_path(dir.path()).parent().unwrap().exists());
+        assert!(
+            add_goal_loop(dir.path(), " ".into(), "goal-1".into(), "t".into(), 5, 3)
+                .await
+                .is_err()
+        );
+        assert!(
+            add_goal_loop(dir.path(), "n".into(), " ".into(), "t".into(), 5, 3)
+                .await
+                .is_err()
+        );
+        assert!(
+            add_goal_loop(dir.path(), "n".into(), "goal-1".into(), "t".into(), 5, 0)
+                .await
+                .is_err()
+        );
+        assert!(!goal_loops_file_path(dir.path()).parent().unwrap().exists());
+
+        let added = add_goal_loop(
+            dir.path(),
+            "ok".into(),
+            "goal-1".into(),
+            "Ship it".into(),
+            5,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(added.next_run_at - added.created_at, 300);
+        assert_eq!(list_goal_loops(dir.path()).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn goal_loop_tick_finishes_legacy_invalid_intervals_without_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_active_goal(dir.path(), "goal-1", "Ship it");
+        seed_goal_loop_store(
+            dir.path(),
+            vec![
+                goal_loop_task("negative", u64::MAX, 0),
+                goal_loop_task("overflow", 1u64 << 63, 0),
+                goal_loop_task("zero", 0, 0),
+            ],
+        )
+        .await;
+
+        let due = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tick_and_collect_due_goal_loops(dir.path(), 1_000),
+        )
+        .await
+        .expect("tick must not hang")
+        .unwrap();
+        assert!(due.is_empty());
+
+        let tasks = list_goal_loops(dir.path()).await.unwrap();
+        let reason = |name: &str| {
+            tasks
+                .iter()
+                .find(|task| task.name == name)
+                .and_then(|task| task.finish_reason.clone())
+        };
+        for name in ["negative", "overflow", "zero"] {
+            assert_eq!(reason(name).as_deref(), Some("invalid_interval"), "{name}");
+        }
+        assert!(tasks.iter().all(|task| task.finished));
+
+        // 已收口的任务不会在后续 tick 里再次被调度。
+        let again = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tick_and_collect_due_goal_loops(dir.path(), 2_000),
+        )
+        .await
+        .expect("second tick must not hang")
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[tokio::test]
+    async fn goal_loop_tick_finishes_when_next_run_cannot_be_scheduled() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_active_goal(dir.path(), "goal-1", "Ship it");
+        seed_goal_loop_store(dir.path(), vec![goal_loop_task("end-of-time", 1, i64::MAX)]).await;
+
+        // next_run_at 已在未来：原样保留，不提前收口。
+        let untouched = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tick_and_collect_due_goal_loops(dir.path(), 1_000),
+        )
+        .await
+        .expect("tick must not hang")
+        .unwrap();
+        assert!(untouched.is_empty());
+        let task = list_goal_loops(dir.path()).await.unwrap().remove(0);
+        assert!(!task.finished && task.enabled);
+
+        // 到了 i64::MAX 才真正到期，且推不出未来时间 → 收口而不是死循环。
+        let due = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tick_and_collect_due_goal_loops(dir.path(), i64::MAX),
+        )
+        .await
+        .expect("tick must not hang")
+        .unwrap();
+        assert!(due.is_empty());
+        let task = list_goal_loops(dir.path()).await.unwrap().remove(0);
+        assert!(task.finished);
+        assert_eq!(task.finish_reason.as_deref(), Some("invalid_schedule"));
+    }
+
+    #[tokio::test]
+    async fn goal_loop_tick_due_stale_and_future_semantics_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_active_goal(dir.path(), "goal-1", "Refreshed title");
+        seed_goal_loop_store(
+            dir.path(),
+            vec![
+                goal_loop_task("due", 1, 100),
+                goal_loop_task("stale", 1, i64::MIN),
+                goal_loop_task("future", 1, 500),
+            ],
+        )
+        .await;
+
+        let due = tick_and_collect_due_goal_loops(dir.path(), 170)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].name, "due");
+        assert_eq!(due[0].next_run_at, 220);
+        assert_eq!(due[0].last_run_at, Some(170));
+        assert_eq!(due[0].iterations_run, 1);
+        assert_eq!(due[0].goal_title, "Refreshed title");
+
+        let tasks = list_goal_loops(dir.path()).await.unwrap();
+        let stale = tasks.iter().find(|task| task.name == "stale").unwrap();
+        assert!(stale.enabled && !stale.finished);
+        assert!(stale.next_run_at > 170 && stale.next_run_at <= 230);
+        assert_eq!(stale.last_run_at, None);
+        assert_eq!(
+            (i128::from(stale.next_run_at) - i128::from(i64::MIN)) % 60,
+            0
+        );
+        let future = tasks.iter().find(|task| task.name == "future").unwrap();
+        assert_eq!(future.next_run_at, 500);
+        assert_eq!(future.updated_at, 0);
+        assert_eq!(future.goal_title, "Refreshed title");
+    }
+
+    #[tokio::test]
+    async fn goal_loop_concurrent_adds_keep_all_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut results = Vec::new();
+        let (a, b, c, d) = tokio::join!(
+            add_goal_loop(dir.path(), "a".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "b".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "c".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "d".into(), "goal-1".into(), "t".into(), 5, 3),
+        );
+        results.extend([a, b, c, d]);
+        let (e, f, g, h) = tokio::join!(
+            add_goal_loop(dir.path(), "e".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "f".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "g".into(), "goal-1".into(), "t".into(), 5, 3),
+            add_goal_loop(dir.path(), "h".into(), "goal-1".into(), "t".into(), 5, 3),
+        );
+        results.extend([e, f, g, h]);
+        assert!(results.iter().all(Result::is_ok));
+
+        let tasks = list_goal_loops(dir.path()).await.unwrap();
+        assert_eq!(tasks.len(), 8);
+        let content = std::fs::read_to_string(goal_loops_file_path(dir.path())).unwrap();
+        let parsed: GoalLoopStore = serde_json::from_str(&content).unwrap();
+        assert_eq!(parsed.tasks.len(), 8);
+    }
 }
