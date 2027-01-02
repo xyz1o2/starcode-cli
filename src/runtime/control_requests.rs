@@ -712,7 +712,8 @@ pub(crate) async fn apply_runtime_settings_and_persist(
 
     let tx = tx.clone();
     tokio::spawn(async move {
-        let result = async {
+        // 持久化任务必须保证发出完成回执：panic 也要补一条错误，否则 UI 永远停在“保存中”。
+        let result = AssertUnwindSafe(async {
             let manager = crate::core::config::settings_manager::SettingsManager::new()
                 .map_err(|error| error.to_string())?;
             let mut settings = manager
@@ -745,13 +746,24 @@ pub(crate) async fn apply_runtime_settings_and_persist(
                 }
             }
             Ok::<(), String>(())
-        }
+        })
+        .catch_unwind()
         .await;
+        let error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error),
+            Err(_) => {
+                append_debug_log_line(
+                    "[DEBUG] Worker: runtime settings persistence panicked; replying with error",
+                );
+                Some("Settings persistence failed unexpectedly.".to_string())
+            }
+        };
 
         let _ = tx
             .send(StreamMessage::RuntimeSettingsPersistenceCompleted {
                 ui_revision: persistence_revision,
-                error: result.err(),
+                error,
             })
             .await;
     });
@@ -765,11 +777,45 @@ pub fn spawn_plugin_op(
     project_root: std::path::PathBuf,
     op: crate::runtime::messages::PluginOp,
 ) {
+    spawn_plugin_op_future(tx, async move { run_plugin_op(&project_root, op).await });
+}
+
+/// 通用插件操作后台任务：任何退出路径（包括 panic）都发一条 `PluginOpResult`，
+/// 保证 UI 的 `plugin_op_pending` 能被释放。
+fn spawn_plugin_op_future<F>(tx: &mpsc::Sender<StreamMessage>, fut: F)
+where
+    F: std::future::Future<Output = Option<String>> + Send + 'static,
+{
     let tx = tx.clone();
     tokio::spawn(async move {
-        let message = run_plugin_op(&project_root, op).await;
+        // 插件操作 panic 时必须回 `PluginOpResult`：否则 UI 的 `plugin_op_pending`
+        // 永远停在 true，面板一直显示 "Registering/Installing…"。
+        let outcome = AssertUnwindSafe(fut).catch_unwind().await;
+        let message = match outcome {
+            Ok(message) => message,
+            Err(payload) => {
+                // `payload` 是 `Box<dyn Any + Send>`；必须取内部 dyn，不能把 Box 本身当 Any。
+                let detail = panic_payload_message(payload.as_ref());
+                append_debug_log_line(&format!(
+                    "[DEBUG] Worker: plugin op panicked; replying with failure: {}",
+                    detail
+                ));
+                Some(format!("Plugin operation failed: {}", detail))
+            }
+        };
         let _ = tx.send(StreamMessage::PluginOpResult { message }).await;
     });
+}
+
+/// 从 panic payload 中提取可读文本，供回执与日志使用。
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return (*s).to_string();
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return s.clone();
+    }
+    "unknown panic".to_string()
 }
 
 /// 在后台执行全局搜索。取消的请求不会发送结果，UI 端的请求 ID 仍是最终竞态保护。
@@ -1383,6 +1429,37 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv())
             .await
             .is_err());
+    }
+
+    /// M4：插件操作 panic 时仍必须回 `PluginOpResult`，否则 UI 的 pending 永不释放。
+    #[tokio::test]
+    async fn plugin_op_panic_still_emits_result() {
+        let (tx, mut rx) = mpsc::channel(2);
+        spawn_plugin_op_future(&tx, async {
+            panic!("simulated plugin op panic");
+        });
+
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("panic 后必须回执")
+            .expect("channel 不应关闭");
+        match message {
+            StreamMessage::PluginOpResult { message } => {
+                let text = message.expect("panic 回执必须带消息");
+                assert!(text.starts_with("Plugin operation failed: "), "{text}");
+                assert!(text.contains("simulated plugin op panic"), "{text}");
+            }
+            other => panic!("expected PluginOpResult, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_str_and_string() {
+        let s: &str = "borrowed";
+        let owned = String::from("owned");
+        assert_eq!(panic_payload_message(&s), "borrowed");
+        assert_eq!(panic_payload_message(&owned), "owned");
+        assert_eq!(panic_payload_message(&42u32), "unknown panic");
     }
     #[tokio::test]
     async fn resume_subagent_from_detail_idle_and_deferred_both_launch_from_checkpoint() {
