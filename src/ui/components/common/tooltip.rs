@@ -1,3 +1,8 @@
+//! 工具提示组件（**当前未接线**：全仓没有任何调用点渲染 `render_tooltip`）。
+//!
+//! 保留供后续组件接入；已知风险点见 `render_tooltip_content`：按字节 `&text[..n]`
+//! 截断，接上前需改成按显示宽度截断（`truncate_display`）。本文件只补注释，不改逻辑。
+
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 

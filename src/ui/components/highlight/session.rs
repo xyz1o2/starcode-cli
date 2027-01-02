@@ -1,4 +1,7 @@
-/// Session management — enhanced session list with preview and metadata.
+//! 会话列表与预览组件（**当前未接线**：全仓没有任何调用点渲染 `render_session_list`）。
+//!
+//! 保留供后续会话管理面板接入；已知风险点见文件末尾 `truncate`：按字节
+//! `&s[..max - 3]` 截断，接上前需改成按显示宽度截断。本文件只补注释，不改逻辑。
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},

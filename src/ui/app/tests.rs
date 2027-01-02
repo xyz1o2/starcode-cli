@@ -129,6 +129,29 @@ fn scroll_to_bottom_is_not_drawn_when_chat_height_is_zero() {
     );
 }
 
+/// 极矮终端（高度 < 4）下 footer 不能超出视口：`footer_h` 夹到 `viewport.height` 后，
+/// 输入区与状态栏仍落在屏幕内，不 panic。
+#[test]
+fn footer_stays_within_ultra_short_viewports() {
+    for height in 1..=4u16 {
+        for paste in [false, true] {
+            let mut state = ChatState::test_fixture();
+            state.show_clear_confirmation = !paste;
+            state.show_paste_confirmation = paste;
+            state.pending_paste = paste.then(|| "a\nb".to_string());
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+            terminal.draw(|f| draw_ui(f, &mut state)).unwrap();
+            let input = state.last_input_area.unwrap();
+            assert!(
+                input.y.saturating_add(input.height) <= height,
+                "height={height} paste={paste}: input {input:?} must stay inside the viewport"
+            );
+            let chat = state.last_chat_area.unwrap();
+            assert!(chat.y.saturating_add(chat.height) <= height);
+        }
+    }
+}
+
 #[test]
 fn scroll_to_bottom_is_clipped_in_narrow_viewports() {
     for width in 1..=20 {
