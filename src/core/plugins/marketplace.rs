@@ -604,7 +604,11 @@ pub async fn ensure_default_marketplace(project_root: &Path) -> Result<Option<St
             )
             .await?;
             return Ok(Some(match sha_opt {
-                Some(sha) => format!("{}@{}", DEFAULT_MARKETPLACE_NAME, &sha[..7.min(sha.len())]),
+                Some(sha) => format!(
+                    "{}@{}",
+                    DEFAULT_MARKETPLACE_NAME,
+                    format_marketplace_sha(&sha)
+                ),
                 None => DEFAULT_MARKETPLACE_NAME.to_string(),
             }));
         }
@@ -625,6 +629,32 @@ pub const GCS_BASE: &str =
     "https://downloads.claude.ai/claude-code-releases/plugins/claude-plugins-official";
 /// zip 内条目的种子目录前缀（对标 ARC_PREFIX）
 pub const GCS_ARC_PREFIX: &str = "marketplaces/claude-plugins-official/";
+
+/// zip 单个条目的解压上限（防御声明超大尺寸的恶意/损坏 zip 造成预分配 OOM）。
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 取 SHA 指针的前 7 个字符用于展示。
+/// 按字符边界截断，不能按字节切片：上游返回非 ASCII 时 `&sha[..7]` 会 panic。
+fn format_marketplace_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// 校验 `latest` 指针是否为合法 ASCII 十六进制 SHA；不满足时调用方应回退 git。
+fn is_valid_marketplace_sha(sha: &str) -> bool {
+    !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// 解压前预分配的容量上限：声明尺寸超过上限时不再预分配，交由读取阶段拒绝。
+fn zip_entry_prealloc_cap(declared_size: u64) -> usize {
+    usize::try_from(declared_size)
+        .unwrap_or(0)
+        .min(MAX_ZIP_ENTRY_BYTES as usize)
+}
+
+/// 声明尺寸是否超过单个 zip 条目上限（超限时拒绝，避免 OOM）。
+fn zip_entry_exceeds_limit(declared_size: u64) -> bool {
+    declared_size > MAX_ZIP_ENTRY_BYTES
+}
 
 /// GCS 快速通道（精准对标 officialMarketplaceGcs.ts）：
 /// 1. GET `{base}/latest` → SHA 指针（约 40 字节，可每次调用）
@@ -656,6 +686,12 @@ pub async fn fetch_official_marketplace_from_gcs(
     let sha = sha.trim().to_string();
     if sha.is_empty() {
         return Err("latest pointer returned empty body".to_string());
+    }
+    if !is_valid_marketplace_sha(&sha) {
+        return Err(format!(
+            "latest pointer is not a hex sha: {}",
+            format_marketplace_sha(&sha)
+        ));
     }
 
     let cache_root = marketplaces_dir(project_root);
@@ -724,10 +760,26 @@ pub async fn fetch_official_marketplace_from_gcs(
             if let Some(p) = dest.parent() {
                 std::fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {}", p.display(), e))?;
             }
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry
+            if zip_entry_exceeds_limit(entry.size()) {
+                return Err(format!(
+                    "zip entry too large ({} bytes > {}): {}",
+                    entry.size(),
+                    MAX_ZIP_ENTRY_BYTES,
+                    name
+                ));
+            }
+            let mut buf = Vec::with_capacity(zip_entry_prealloc_cap(entry.size()));
+            // 按实际上限读取，防止声明尺寸偏小但实际解压膨胀超出上限。
+            let mut limited = (&mut entry).take(MAX_ZIP_ENTRY_BYTES + 1);
+            limited
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("read {}: {}", name, e))?;
+            if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+                return Err(format!(
+                    "zip entry exceeded size limit ({} bytes): {}",
+                    MAX_ZIP_ENTRY_BYTES, name
+                ));
+            }
             std::fs::write(&dest, buf).map_err(|e| format!("write {}: {}", dest.display(), e))?;
         }
         Ok(())
@@ -775,7 +827,13 @@ pub async fn update_marketplace(project_root: &Path, name: &str) -> Result<Strin
 
     if name == DEFAULT_MARKETPLACE_NAME {
         match fetch_official_marketplace_from_gcs(project_root).await {
-            Ok(Some(sha)) => return Ok(format!("Updated {} ({})", name, &sha[..7.min(sha.len())])),
+            Ok(Some(sha)) => {
+                return Ok(format!(
+                    "Updated {} ({})",
+                    name,
+                    format_marketplace_sha(&sha)
+                ))
+            }
             Ok(None) => return Ok(format!("{} already up to date", name)),
             Err(e) => {
                 tracing_debug(&format!("GCS update failed, falling back to git: {}", e));
@@ -849,5 +907,54 @@ mod tests {
             .await
             .expect("remove should succeed");
         assert!(!dir.exists());
+    }
+
+    /// M2：SHA 截断必须按字符边界，非 ASCII 前缀不能 panic。
+    #[test]
+    fn format_marketplace_sha_is_char_safe() {
+        assert_eq!(format_marketplace_sha("中文sha"), "中文sha");
+        assert_eq!(format_marketplace_sha("abc"), "abc");
+        assert_eq!(format_marketplace_sha("0123456789abcdef"), "0123456");
+        // 多字节前缀落在第 7 字节之前/之后都不能触发切片 panic
+        assert_eq!(format_marketplace_sha("éééééééé"), "ééééééé");
+        assert_eq!(format_marketplace_sha(""), "");
+        // 带 UTF-8 BOM 的响应体同样安全：BOM 本身是 1 个字符，按字符截断不 panic
+        assert_eq!(
+            format_marketplace_sha("\u{feff}abcdef0123"),
+            "\u{feff}abcdef"
+        );
+    }
+
+    #[test]
+    fn marketplace_sha_must_be_ascii_hex() {
+        assert!(is_valid_marketplace_sha("0123456789abcdef"));
+        assert!(is_valid_marketplace_sha("ABCDEF0123"));
+        assert!(!is_valid_marketplace_sha(""));
+        assert!(!is_valid_marketplace_sha("中文sha"));
+        assert!(!is_valid_marketplace_sha("0123-xyz"));
+        assert!(!is_valid_marketplace_sha("\u{feff}abcdef"));
+    }
+
+    /// M3：超大声明尺寸不能导致预分配 OOM，且超过上限的条目必须被拒绝。
+    #[test]
+    fn zip_entry_prealloc_is_capped_and_oversize_rejected() {
+        assert_eq!(zip_entry_prealloc_cap(0), 0);
+        assert_eq!(zip_entry_prealloc_cap(1024), 1024);
+        assert_eq!(
+            zip_entry_prealloc_cap(MAX_ZIP_ENTRY_BYTES),
+            MAX_ZIP_ENTRY_BYTES as usize
+        );
+        assert_eq!(
+            zip_entry_prealloc_cap(MAX_ZIP_ENTRY_BYTES + 1),
+            MAX_ZIP_ENTRY_BYTES as usize
+        );
+        assert_eq!(
+            zip_entry_prealloc_cap(u64::MAX),
+            MAX_ZIP_ENTRY_BYTES as usize
+        );
+        assert!(!zip_entry_exceeds_limit(0));
+        assert!(!zip_entry_exceeds_limit(MAX_ZIP_ENTRY_BYTES));
+        assert!(zip_entry_exceeds_limit(MAX_ZIP_ENTRY_BYTES + 1));
+        assert!(zip_entry_exceeds_limit(u64::MAX));
     }
 }

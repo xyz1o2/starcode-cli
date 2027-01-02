@@ -546,6 +546,15 @@ fn poll_loop_tasks_in_scope(
     true
 }
 
+/// 生成 goal-loop 轮次提示的尾部：推进指令 + 完成后的 `/goal done` 提示。
+/// 必须是真正的换行；此前源码里的 `\\n` 让模型看到的是字面量 `\n` 和多余缩进。
+fn goal_loop_prompt_suffix(goal_id: &str) -> String {
+    format!(
+        "\nAdvance this goal one round: make the next concrete step, verify it, then stop cleanly. Do not start unrelated work.\nOnce the goal is fully achieved and verified, tell the user to run `/goal done {}` — the loop stops on its own next tick.",
+        crate::commands::parity::short_id(goal_id)
+    )
+}
+
 /// 触发到期的 `/goal-loop` 任务：把目标上下文包成一轮轮次的提示词交给 agent。
 async fn apply_goal_loop_tasks(
     state: &mut ChatState,
@@ -573,13 +582,7 @@ async fn apply_goal_loop_tasks(
                 message.push_str(&format!("## Current Goal: {}\n", task.goal_title));
             }
         }
-        message.push_str(
-            "\nAdvance this goal one round: make the next concrete step, verify it, then \\n             stop cleanly. Do not start unrelated work.\n",
-        );
-        message.push_str(&format!(
-            "Once the goal is fully achieved and verified, tell the user to run \\n             `/goal done {}` — the loop stops on its own next tick.",
-            crate::commands::parity::short_id(&task.goal_id)
-        ));
+        message.push_str(&goal_loop_prompt_suffix(&task.goal_id));
 
         state.chat_history.push(ChatEntry::user(format!(
             "[goal-loop:{}] (iteration {}/{}) {}",
@@ -1222,5 +1225,16 @@ mod tests {
             state.current_status_line,
             Some(crate::core::i18n::t1("ui.loop.poll_failed").replace("{error}", "unreadable"))
         );
+    }
+
+    /// M5：goal-loop 提示里必须是真换行，不能再出现字面量 `\n` 和多余缩进。
+    #[test]
+    fn goal_loop_prompt_suffix_uses_real_newlines() {
+        let suffix = goal_loop_prompt_suffix("0123456789abcdef");
+        assert!(!suffix.contains("\\n"), "不能含字面量反斜杠 n: {suffix:?}");
+        assert!(suffix.contains("\nAdvance this goal one round:"));
+        assert!(suffix.contains("then stop cleanly. Do not start unrelated work.\n"));
+        assert!(suffix.contains("`/goal done 01234567`"));
+        assert!(!suffix.contains("             "), "不应残留缩进空格");
     }
 }
