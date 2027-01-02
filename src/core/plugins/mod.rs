@@ -51,6 +51,39 @@ fn validate_new_plugin_name(plugin_name: &str) -> Result<(), String> {
     ))
 }
 
+/// 校验已存在的插件路径在规范化（解析符号链接、折叠 `..`）后仍位于插件根目录之内。
+///
+/// 名字闸门（`validate_new_plugin_name`）已经挡住 `..`、路径分隔符与绝对路径；
+/// 这里再兜一层，防止插件目录本身是指向根目录之外的符号链接时被
+/// `remove_dir_all` 或 `git pull` 误操作。`plugin_path` 必须已存在。
+fn ensure_plugin_path_within_plugins_dir(
+    plugins_dir: &Path,
+    plugin_path: &Path,
+) -> Result<(), String> {
+    let dir_canonical = plugins_dir.canonicalize().map_err(|e| {
+        format!(
+            "failed to resolve plugins directory {}: {}",
+            plugins_dir.display(),
+            e
+        )
+    })?;
+    let path_canonical = plugin_path.canonicalize().map_err(|e| {
+        format!(
+            "failed to resolve plugin path {}: {}",
+            plugin_path.display(),
+            e
+        )
+    })?;
+    if !path_canonical.starts_with(&dir_canonical) {
+        return Err(format!(
+            "plugin path escapes plugins directory: {} (resolved to {})",
+            plugin_path.display(),
+            path_canonical.display()
+        ));
+    }
+    Ok(())
+}
+
 fn scope_storage(project_root: &Path, scope: &str) -> crate::core::config::storage::Storage {
     crate::core::config::storage::Storage::new(scope_target_dir(project_root, scope))
 }
@@ -136,11 +169,21 @@ pub async fn resolve_installed_plugins(project_root: &Path) -> Result<Vec<Resolv
     // 合并两个安装范围：project 优先于 user（同名覆盖）
     let mut entries: Vec<PluginEntry> = Vec::new();
     for scope in [SCOPE_USER, SCOPE_PROJECT] {
-        let mut list = load_manifest_scoped(project_root, scope).await?.plugins;
-        for e in &mut list {
+        let list = load_manifest_scoped(project_root, scope).await?.plugins;
+        for mut e in list {
+            // manifest 里的插件名是安装/卸载/更新拼接路径的唯一来源，
+            // 非法名字（含 `..`、路径分隔符、绝对路径等）不能进入解析结果，
+            // 否则 UI 面板会把越界路径当成可卸载项。
+            if !is_valid_plugin_name(&e.name) {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[plugin] manifest entry {:?} in {} scope skipped: name must be [a-zA-Z0-9-]",
+                    e.name, scope
+                ));
+                continue;
+            }
             e.scope = scope.to_string();
+            entries.push(e);
         }
-        entries.extend(list);
     }
     // 去重：project 覆盖 user（后写入者保留）
     let mut seen = std::collections::HashSet::new();
@@ -189,6 +232,10 @@ pub async fn inspect_plugin(
     project_root: &Path,
     plugin_name: &str,
 ) -> Result<Option<ResolvedPlugin>, String> {
+    // 名字闸门：inspect 不直接拼路径（路径拼接在 resolve_installed_plugins），
+    // 但调用方（inspect/validate/enable/disable）都用它按名查找，非法名字
+    // 直接拒绝，避免下游把越界名字当作可操作插件。
+    validate_new_plugin_name(plugin_name)?;
     let plugins = resolve_installed_plugins(project_root).await?;
     Ok(plugins
         .into_iter()
@@ -675,6 +722,10 @@ pub async fn update_plugin(
     project_root: &Path,
     plugin_name: &str,
 ) -> Result<UpdatePluginResult, String> {
+    // 名字闸门：拒绝 `..`、路径分隔符、绝对路径等越界插件名，
+    // 防止 `git -C <root> pull` 作用到插件目录之外。
+    validate_new_plugin_name(plugin_name)?;
+
     let plugin = inspect_plugin(project_root, plugin_name)
         .await?
         .ok_or_else(|| format!("plugin `{}` not found", plugin_name))?;
@@ -691,6 +742,9 @@ pub async fn update_plugin(
             )),
         });
     }
+
+    let plugins_dir = plugins_dir_scoped(project_root, &plugin.entry.scope);
+    ensure_plugin_path_within_plugins_dir(&plugins_dir, &plugin.root)?;
 
     match plugin.entry.install_type.as_str() {
         "git" => {
@@ -787,12 +841,18 @@ pub async fn update_plugin(
 }
 
 pub async fn remove_plugin(project_root: &Path, plugin_name: &str) -> Result<bool, String> {
+    // 名字闸门：拒绝 `..`、路径分隔符、绝对路径等越界插件名，
+    // 防止 `plugins_dir.join(plugin_name)` 落到插件目录之外被 `remove_dir_all` 删除。
+    validate_new_plugin_name(plugin_name)?;
+
     // 范围感知卸载：project 优先，其次 user
     let mut removed_any = false;
     for scope in [SCOPE_PROJECT, SCOPE_USER] {
-        let plugin_path = plugins_dir_scoped(project_root, scope).join(plugin_name);
+        let plugins_dir = plugins_dir_scoped(project_root, scope);
+        let plugin_path = plugins_dir.join(plugin_name);
         let mut removed_fs = false;
         if plugin_path.exists() {
+            ensure_plugin_path_within_plugins_dir(&plugins_dir, &plugin_path)?;
             removed_fs = true;
             removed_any = true;
             if plugin_path.is_dir() {
@@ -1284,5 +1344,233 @@ mod install_gate_tests {
             validate_new_plugin_name(&normalize_plugin_name(name))
                 .expect("归一后的名字必须能过安装闸门");
         }
+    }
+}
+
+#[cfg(test)]
+mod plugin_name_traversal_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    /// 串行化会改写进程环境变量的用例（lib 测试本来就用 `--test-threads=1`）。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 把 `STAR_CONFIG_DIR` 指向工作树内的临时目录、关闭日志，并在 Drop 时还原。
+    struct PluginTestEnv {
+        _config_dir: tempfile::TempDir,
+        previous_config_dir: Option<OsString>,
+        previous_log_enabled: Option<OsString>,
+    }
+
+    impl PluginTestEnv {
+        fn install() -> Self {
+            let target_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+            std::fs::create_dir_all(&target_root).expect("mkdir target");
+            let config_dir = tempfile::tempdir_in(&target_root).expect("tmp config dir");
+            let previous_config_dir = std::env::var_os("STAR_CONFIG_DIR");
+            let previous_log_enabled = std::env::var_os("STAR_LOG_ENABLED");
+            std::env::set_var("STAR_CONFIG_DIR", config_dir.path());
+            std::env::set_var("STAR_LOG_ENABLED", "0");
+            Self {
+                _config_dir: config_dir,
+                previous_config_dir,
+                previous_log_enabled,
+            }
+        }
+    }
+
+    impl Drop for PluginTestEnv {
+        fn drop(&mut self) {
+            match self.previous_config_dir.take() {
+                Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+                None => std::env::remove_var("STAR_CONFIG_DIR"),
+            }
+            match self.previous_log_enabled.take() {
+                Some(value) => std::env::set_var("STAR_LOG_ENABLED", value),
+                None => std::env::remove_var("STAR_LOG_ENABLED"),
+            }
+        }
+    }
+
+    /// 构造 `tmp/a/b/c/proj`，在 `tmp/a/b/c` 放哨兵文件，在 `proj` 建 `.star/extensions`。
+    fn traversal_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let c = tmp.path().join("a").join("b").join("c");
+        let project_root = c.join("proj");
+        std::fs::create_dir_all(plugins_dir(&project_root)).expect("mkdir extensions");
+        let sentinel = c.join("sentinel.txt");
+        std::fs::write(&sentinel, "keep me").expect("write sentinel");
+        (tmp, project_root, sentinel)
+    }
+
+    fn run_blocking<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().expect("rt").block_on(fut)
+    }
+
+    /// `remove_plugin("../../..")` 必须在名字闸门被拒，且不能删掉插件目录之外的目录。
+    #[test]
+    fn remove_plugin_rejects_traversal_name_and_keeps_outside_dirs() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (tmp, project_root, sentinel) = traversal_fixture();
+        let c_dir = tmp.path().join("a").join("b").join("c");
+
+        let err = run_blocking_remove(&project_root, "../../..")
+            .expect_err("traversal name must be rejected");
+        assert!(
+            err.contains("invalid plugin name") || err.contains("escapes"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            c_dir.exists(),
+            "outside dir must survive: {}",
+            c_dir.display()
+        );
+        assert!(sentinel.exists(), "sentinel file must survive");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep me");
+    }
+
+    fn run_blocking_remove(project_root: &Path, name: &str) -> Result<bool, String> {
+        run_blocking(remove_plugin(project_root, name))
+    }
+
+    /// Windows 绝对路径字符串同样必须被拒，且不删任何东西。
+    #[test]
+    fn remove_plugin_rejects_windows_absolute_path() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (tmp, project_root, sentinel) = traversal_fixture();
+
+        let err = run_blocking_remove(&project_root, "C:\\Windows")
+            .expect_err("windows absolute path must be rejected");
+        assert!(
+            err.contains("invalid plugin name") || err.contains("escapes"),
+            "unexpected error: {err}"
+        );
+        assert!(tmp.path().join("a").join("b").join("c").exists());
+        assert!(sentinel.exists());
+    }
+
+    /// 合法名字且插件不存在 → `Ok(false)`，不 panic、不报错。
+    #[test]
+    fn remove_plugin_missing_valid_name_returns_false() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (tmp, project_root, sentinel) = traversal_fixture();
+
+        let removed = run_blocking_remove(&project_root, "valid-name").expect("ok");
+        assert!(!removed);
+        assert!(sentinel.exists());
+        assert!(tmp.path().join("a").join("b").join("c").exists());
+    }
+
+    /// `update_plugin("../../..")` 必须被名字闸门拒绝，且不触发 `git pull`。
+    #[test]
+    fn update_plugin_rejects_traversal_name() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (_tmp, project_root, sentinel) = traversal_fixture();
+
+        let err = match run_blocking(update_plugin(&project_root, "../../..")) {
+            Err(err) => err,
+            Ok(result) => panic!(
+                "traversal name must be rejected, got success={} error={:?}",
+                result.success, result.error
+            ),
+        };
+        assert!(
+            err.contains("invalid plugin name") || err.contains("escapes"),
+            "unexpected error: {err}"
+        );
+        assert!(sentinel.exists());
+    }
+
+    /// `inspect_plugin` 同样拒绝非法插件名。
+    #[test]
+    fn inspect_plugin_rejects_invalid_name() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (_tmp, project_root, sentinel) = traversal_fixture();
+
+        let err = run_blocking(inspect_plugin(&project_root, "../../.."))
+            .expect_err("traversal name must be rejected");
+        assert!(
+            err.contains("invalid plugin name"),
+            "unexpected error: {err}"
+        );
+        assert!(sentinel.exists());
+    }
+
+    /// manifest 里非法名字的 entry 不能进入 `resolve_installed_plugins` 的结果，
+    /// 否则 UI 面板会把越界路径当成可卸载项。
+    #[test]
+    fn resolve_installed_plugins_skips_invalid_manifest_names() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let (tmp, project_root, _sentinel) = traversal_fixture();
+
+        let manifest = serde_json::json!({
+            "plugins": [
+                {
+                    "name": "../../evil",
+                    "source": "local:./evil",
+                    "install_type": "local",
+                    "installed_at": 1,
+                    "enabled": true,
+                    "scope": "project"
+                },
+                {
+                    "name": "good-plugin",
+                    "source": "local:./good",
+                    "install_type": "local",
+                    "installed_at": 1,
+                    "enabled": true,
+                    "scope": "project"
+                }
+            ]
+        });
+        std::fs::write(
+            manifest_path(&project_root),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .expect("write manifest");
+        std::fs::create_dir_all(plugins_dir(&project_root).join("good-plugin"))
+            .expect("mkdir good");
+
+        let resolved = run_blocking(resolve_installed_plugins(&project_root)).expect("resolve");
+        let names: Vec<&str> = resolved.iter().map(|p| p.entry.name.as_str()).collect();
+        assert!(
+            !names.contains(&"../../evil"),
+            "invalid entry must be skipped: {names:?}"
+        );
+        assert!(
+            names.contains(&"good-plugin"),
+            "valid entry kept: {names:?}"
+        );
+        assert!(tmp.path().exists());
+    }
+
+    /// 规范化边界校验：插件目录若是指向插件根之外的符号链接，必须拒绝删改。
+    #[cfg(unix)]
+    #[test]
+    fn remove_plugin_rejects_symlink_escaping_plugins_dir() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        let outside_sentinel = outside.join("keep.txt");
+        std::fs::write(&outside_sentinel, "x").expect("write outside sentinel");
+        let extensions = plugins_dir(&project_root);
+        std::fs::create_dir_all(&extensions).expect("mkdir extensions");
+        std::os::unix::fs::symlink(&outside, extensions.join("linked")).expect("symlink");
+
+        let err = run_blocking_remove(&project_root, "linked")
+            .expect_err("symlink escape must be rejected");
+        assert!(err.contains("escapes"), "unexpected error: {err}");
+        assert!(outside.exists(), "outside dir must survive");
+        assert!(outside_sentinel.exists(), "outside sentinel must survive");
     }
 }
