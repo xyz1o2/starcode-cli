@@ -16,6 +16,15 @@
 //!
 //! 环境变量退出机制：`STAR_SENSITIVE_FILE_ASK=0` 整体关闭（0/false/off）。
 //!
+//! - Grep 的文件过滤模式与 `dir_path` 别名也纳入门闸：`include_pattern`（及
+//!   `file_pattern`/`include`/`Glob`/`glob` 别名）、`exclude_pattern`、
+//!   `file_types`（元素转成 `*.<ext>`）只要可能匹配敏感文件名（`*.env`、
+//!   `**/.env*`、`*`、`**/*`）就按动态命中询问；字面量敏感名（`include_pattern=".env"`）
+//!   按直接敏感命中。`exclude_pattern` 走同一规则（保守，宁可多问一次）；
+//!   不可能命中的模式（`*.rs`、`src/**/*.ts`）放行。只对 `Grep` 生效。
+//!   注意：不带任何模式、只给目录的 `Grep` 仍会按 walker 口径读到目录下的
+//!   隐藏文件，本模块不据此弹框（否则每次普通搜索都要确认）。
+//!
 //! 两个边界语义（都是有意的，不是漏）：
 //! - **只读结果缓存会短路第二次同参数读取**：`Read .env` 第二次命中
 //!   tool cache 时连 `pass_gate` 都不进，直接返回已读内容 —— 内容已在
@@ -255,16 +264,19 @@ fn glob_pattern_is_safe(pattern: &str) -> bool {
     let Ok(glob) = glob::Pattern::new(basename) else {
         return false;
     };
-    !SENSITIVE_GLOB_SAMPLES.iter().any(|sample| {
-        glob.matches_with(
-            sample,
-            glob::MatchOptions {
-                case_sensitive: false,
-                require_literal_separator: false,
-                require_literal_leading_dot: false,
-            },
-        )
-    })
+    !SENSITIVE_GLOB_SAMPLES
+        .iter()
+        .any(|sample| glob.matches_with(sample, glob_match_options()))
+}
+
+/// 敏感样例匹配口径：大小写不敏感、`*` 不要求字面分隔符、不要求字面前导点
+/// （`.env` 这种点开头文件名也要能被 `*`/`*.env` 命中，否则漏判）。
+fn glob_match_options() -> glob::MatchOptions {
+    glob::MatchOptions {
+        case_sensitive: false,
+        require_literal_separator: false,
+        require_literal_leading_dot: false,
+    }
 }
 
 /// `for x in <pattern>` 列表里的通配是否安全：
@@ -2037,6 +2049,10 @@ fn variable_name_of(node: tree_sitter::Node, source: &str) -> Option<String> {
 /// ReadManyFiles pattern 形态）、`notebook_path`（Notebook 系列）、
 /// `paths`（字符串数组）。没被列出的键一律不动——宁可少查也不能把
 /// `pattern="*.pem"` 这种搜索词误当路径。
+///
+/// `dir_path` 不在通用清单里：它是 Glob/LS/Bash 的目录参数，语义与 `path`
+/// 不同；Grep 的 `dir_path` 别名由 `grep_path_args` 单独处理。
+/// `file_paths`（Read 批量形态）也暂不纳入，见任务报告「未做项」。
 fn path_args(args: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in ["file_path", "path", "notebook_path"] {
@@ -2052,6 +2068,146 @@ fn path_args(args: &serde_json::Value) -> Vec<String> {
         }
     }
     out
+}
+
+/// Grep 专属的路径参数：`path` 的别名 `dir_path`（`src/tools/search.rs:628-633`）。
+/// 只对 Grep 生效——其它工具（Glob/LS/Bash）的 `dir_path` 语义不同，不套用。
+fn grep_path_args(args: &serde_json::Value) -> Vec<String> {
+    args.get("dir_path")
+        .and_then(|v| v.as_str())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+/// Grep 的文件过滤模式参数（`include_pattern` 及旧别名、`exclude_pattern`、
+/// `file_types`），每个元素是「模式文本」：`file_types` 的扩展名会被转成 `*.<ext>`。
+///
+/// 与 `src/tools/search.rs::resolve_include_pattern` 的优先级对齐：`include_pattern`
+/// 键一旦存在（哪怕不是字符串）就只用它，旧别名 `file_pattern`/`include`/`Glob`/`glob`
+/// 不再生效；这样不会因为「执行层没用的别名」制造误报。
+fn grep_pattern_args(args: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let include = match args.get("include_pattern") {
+        Some(value) => value.as_str().map(str::to_string),
+        None => ["file_pattern", "include", "Glob", "glob"]
+            .into_iter()
+            .find_map(|key| args.get(key).and_then(|v| v.as_str()).map(str::to_string)),
+    };
+    if let Some(pattern) = include {
+        out.push(pattern);
+    }
+    if let Some(pattern) = args.get("exclude_pattern").and_then(|v| v.as_str()) {
+        out.push(pattern.to_string());
+    }
+    if let Some(arr) = args.get("file_types").and_then(|v| v.as_array()) {
+        for value in arr {
+            if let Some(ext) = value.as_str() {
+                // 模型可能带前导点（`.env`），统一成 `*.env` 再判。
+                let ext = ext.trim().trim_start_matches('.');
+                if !ext.is_empty() {
+                    out.push(format!("*.{ext}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 通配模式里 globset 也认、但 `has_unescaped_glob` 不认的元字符（`{a,b}` 花括号分支）。
+fn pattern_has_glob_meta(basename: &str) -> bool {
+    has_unescaped_glob(basename) || basename.contains('{') || basename.contains('}')
+}
+
+/// 把 `{a,b}` 花括号分支展开成若干具体模式。
+///
+/// Grep 的 include/exclude 由 globset 编译，`*.{rs,toml}` 是合法写法；`glob` crate
+/// 不认花括号，直接判会漏掉 `{*.env,*.rs}`。展开失败（花括号不配对、嵌套过深、
+/// 分支超过 64 个）返回 `None`，调用方按不安全处理（失败关闭）。
+fn expand_brace_alternatives(pattern: &str) -> Option<Vec<String>> {
+    const MAX_ALTERNATIVES: usize = 64;
+    const MAX_PASSES: usize = 8;
+    let mut current = vec![pattern.to_string()];
+    for _ in 0..MAX_PASSES {
+        let mut next = Vec::new();
+        let mut any = false;
+        for pat in &current {
+            let Some(open) = pat.find('{') else {
+                next.push(pat.clone());
+                continue;
+            };
+            let close = open + pat[open..].find('}')?;
+            let body = &pat[open + 1..close];
+            any = true;
+            for alt in body.split(',') {
+                if next.len() >= MAX_ALTERNATIVES {
+                    return None;
+                }
+                next.push(format!("{}{}{}", &pat[..open], alt, &pat[close + 1..]));
+            }
+        }
+        current = next;
+        if !any {
+            break;
+        }
+    }
+    Some(current)
+}
+
+/// 通配模式可能匹配到的第一个敏感样例对应的类别文案（卡片展示用）。
+fn matched_sensitive_sample_kind(pattern: &str) -> Option<&'static str> {
+    let basename = pattern.rsplit(['/', '\\']).next().unwrap_or(pattern);
+    let glob = glob::Pattern::new(basename).ok()?;
+    SENSITIVE_GLOB_SAMPLES.iter().find_map(|sample| {
+        glob.matches_with(sample, glob_match_options())
+            .then(|| sensitive_basename(sample))
+            .flatten()
+    })
+}
+
+/// 单个 Grep 文件过滤模式是否可能读到敏感文件。
+///
+/// - 字面量敏感 basename（`include_pattern=".env"`、`"config/id_rsa"`）→
+///   `HitKind::Sensitive`（每次都问，不能保存授权）；
+/// - 通配模式（`*.env`、`**/.env*`、`*`、`**/*`、`*.pem`）→ 用 `glob_pattern_is_safe`
+///   判断：不可能匹配任一敏感样例就放行，可能匹配则 `HitKind::Dynamic`（不可保存，
+///   但用户可「允许一次」）；
+/// - 无通配、也不是敏感名的字面量（`src`、`.env.example`）→ 放行；
+/// - 空模式放行：Grep 执行层对空 include 不会产出任何文件。
+///
+/// `exclude_pattern` 也走同一规则（保守：宁可多问一次）。
+fn pattern_hit_kind(pattern: &str) -> Option<(&'static str, HitKind)> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if pattern_has_glob_meta(basename) {
+        let alternatives = if basename.contains(['{', '}']) {
+            match expand_brace_alternatives(trimmed) {
+                Some(alts) if !alts.is_empty() => alts,
+                _ => return Some((DYNAMIC, HitKind::Dynamic)),
+            }
+        } else {
+            vec![trimmed.to_string()]
+        };
+        let mut hit_kind = None;
+        for alt in alternatives {
+            if glob_pattern_is_safe(&alt) {
+                continue;
+            }
+            let kind = matched_sensitive_sample_kind(&alt).unwrap_or(DYNAMIC);
+            if kind != DYNAMIC {
+                return Some((kind, HitKind::Dynamic));
+            }
+            hit_kind = Some(DYNAMIC);
+        }
+        return hit_kind.map(|kind| (kind, HitKind::Dynamic));
+    }
+    if let Some(kind) = sensitive_path(trimmed) {
+        return Some((kind, HitKind::Sensitive));
+    }
+    // 无通配但写法怪异（`--config=.env`）仍按字面量敏感处理；`src`、`.env.example` 放行。
+    check_literal_path(trimmed).map(|kind| (kind, HitKind::Sensitive))
 }
 
 /// 门闸命中的类别：直接命中敏感文件名，还是无法静态判断的展开。
@@ -2121,7 +2277,12 @@ pub fn dynamic_grantable(command: &str) -> bool {
 /// 工具覆盖面：
 /// - Bash：扫 `command` 字符串；
 /// - 其余带路径参数的工具（Read/Write/Edit 家族/Grep/Glob/LS/LSP/Notebook/
-///   ReadManyFiles）：扫 `file_path`/`path`/`notebook_path`/`paths`。
+///   ReadManyFiles）：扫 `file_path`/`path`/`notebook_path`/`paths`；
+/// - Grep 额外扫 `dir_path` 别名与文件过滤模式（`include_pattern` 及旧别名、
+///   `exclude_pattern`、`file_types`）：模式可能匹配敏感文件名即按动态命中，
+///   字面量敏感名按直接敏感命中。只对 Grep 生效——其它工具的 `dir_path` 语义不同。
+///
+/// 先查路径再查模式：`path="src/.env"` 这类直接访问优先归为 `Sensitive`。
 ///
 /// MCP 工具（`mcp__*`）不在此列——参数 schema 形态未知，强扫只会误报。
 pub fn guard_hit_kind(
@@ -2141,9 +2302,20 @@ pub fn guard_hit_kind(
     if tool_name.starts_with("mcp__") {
         return None;
     }
-    for path in path_args(args) {
+    let mut paths = path_args(args);
+    if tool_name == "Grep" {
+        paths.extend(grep_path_args(args));
+    }
+    for path in paths {
         if let Some(kind) = sensitive_path(&path) {
             return Some((kind, HitKind::Sensitive));
+        }
+    }
+    if tool_name == "Grep" {
+        for pattern in grep_pattern_args(args) {
+            if let Some(hit) = pattern_hit_kind(&pattern) {
+                return Some(hit);
+            }
         }
     }
     None
@@ -2961,5 +3133,141 @@ mod tests {
         assert!(!parse_flag(Some("0")));
         assert!(!parse_flag(Some("false")));
         assert!(!parse_flag(Some("OFF")));
+    }
+
+    /// Grep 的文件过滤模式可能读到 `.env` / `*.pem` / SSH 私钥时必须弹敏感确认；
+    /// 不可能命中的模式（`*.rs`、`src/**/*.ts`）放行。
+    #[test]
+    fn grep_include_pattern_and_file_types_hit_sensitive_paths() {
+        // 可能匹配敏感文件名 → Dynamic（不可保存，可允许一次）
+        let wildcard = guard_hit_kind(
+            "Grep",
+            &json!({"query": "API_KEY", "include_pattern": "**/.env*"}),
+        )
+        .expect("wildcard include must hit");
+        assert_eq!(wildcard.1, HitKind::Dynamic);
+        assert!(matches!(wildcard.0, ".env" | ".env.*" | DYNAMIC));
+
+        for args in [
+            json!({"query": "x", "include_pattern": "*"}),
+            json!({"query": "x", "include_pattern": "*.env"}),
+            json!({"query": "x", "include_pattern": "*.pem"}),
+            json!({"query": "x", "include_pattern": "**/*"}),
+            json!({"query": "x", "include_pattern": "id_rsa*"}),
+            json!({"query": "x", "include_pattern": "*.{rs,env}"}),
+            json!({"query": "x", "file_types": ["env"]}),
+            json!({"query": "x", "file_types": [".pem"]}),
+            json!({"query": "x", "exclude_pattern": "**/*.env"}),
+            json!({"query": "x", "include": "*.env"}),
+            json!({"query": "x", "glob": "**/.env*"}),
+            json!({"query": "x", "Glob": "*.pem"}),
+            json!({"query": "x", "file_pattern": "*.env"}),
+        ] {
+            let hit = guard_hit_kind("Grep", &args).unwrap_or_else(|| panic!("{args}"));
+            assert_eq!(hit.1, HitKind::Dynamic, "{args}");
+        }
+
+        // 字面量敏感名 → Sensitive（每次都问，不能保存）。
+        // `exclude_pattern="**/.env"` 同样按字面量敏感命中（保守：宁可多问一次，
+        // 见模块头与报告「取舍」一节）。
+        for args in [
+            json!({"query": "x", "include_pattern": ".env"}),
+            json!({"query": "x", "include_pattern": "config/id_rsa"}),
+            json!({"query": "x", "include_pattern": "src/.env.prod"}),
+            json!({"query": "x", "exclude_pattern": "**/.env"}),
+        ] {
+            let hit = guard_hit_kind("Grep", &args).unwrap_or_else(|| panic!("{args}"));
+            assert_eq!(hit.1, HitKind::Sensitive, "{args}");
+        }
+
+        // 不可能命中敏感名 → 放行
+        for args in [
+            json!({"query": "x", "include_pattern": "*.rs"}),
+            json!({"query": "x", "include_pattern": "src/**/*.ts"}),
+            json!({"query": "x", "include_pattern": "**/*.md"}),
+            json!({"query": "x", "include_pattern": "*.{rs,toml}"}),
+            json!({"query": "x", "include_pattern": "src"}),
+            json!({"query": "x", "include_pattern": ".env.example"}),
+            json!({"query": "x", "include_pattern": ""}),
+            json!({"query": "x", "file_types": ["rs"]}),
+            json!({"query": "x", "file_types": ["rs", "toml"]}),
+            json!({"query": "x", "exclude_pattern": "**/*.rs"}),
+            json!({"query": "x", "path": "src"}),
+            json!({"query": "x", "path": "src", "include_pattern": "src/*.rs"}),
+            json!({"query": "x", "dir_path": "src"}),
+            json!({"query": "x", "path": "src", "include_pattern": 123, "include": "*.env"}),
+        ] {
+            assert_eq!(guard_hit_kind("Grep", &args), None, "{args}");
+        }
+
+        // 原有 path 行为保持：指向敏感文件仍直接命中
+        assert_eq!(
+            guard_hit_kind("Grep", &json!({"query": "x", "path": "src/.env"})),
+            Some((".env", HitKind::Sensitive))
+        );
+        assert_eq!(
+            guard_hit_kind("Grep", &json!({"query": "x", "dir_path": "src/.env"})),
+            Some((".env", HitKind::Sensitive))
+        );
+        // path 命中优先于模式命中
+        assert_eq!(
+            guard_hit_kind(
+                "Grep",
+                &json!({"query": "x", "path": "src/.env", "include_pattern": "*"})
+            ),
+            Some((".env", HitKind::Sensitive))
+        );
+    }
+
+    /// 模式检查只对 Grep 生效；其它工具的同名字段不误伤。
+    #[test]
+    fn grep_pattern_check_is_scoped_to_grep() {
+        assert_eq!(
+            guard_hit_kind(
+                "Read",
+                &json!({"file_path": "a.rs", "include_pattern": "*"})
+            ),
+            None
+        );
+        assert_eq!(
+            guard_hit_kind("Glob", &json!({"pattern": "*"})),
+            None,
+            "Glob 的 pattern 只列文件名，不做模式检查"
+        );
+        assert_eq!(
+            guard_hit_kind("Glob", &json!({"dir_path": ".env"})),
+            None,
+            "dir_path 别名只对 Grep 生效"
+        );
+        assert_eq!(
+            guard_hit_kind("LS", &json!({"directory": ".", "filter_ext": ["env"]})),
+            None
+        );
+        // 大小写不敏感地归一化到注册名 Grep
+        assert!(
+            guard_hit_kind("GREP", &json!({"query": "x", "include_pattern": "*.env"})).is_some()
+        );
+        // Grep 动态命中不能保存窄授权（只接受 Bash 命令文本）
+        let args = json!({"query": "x", "include_pattern": "*.env"});
+        let hit = guard_hit_kind("Grep", &args).expect("dynamic hit");
+        assert!(narrow_grant_scope("Grep", &args, hit.0).is_err());
+    }
+
+    /// 模式检查自身不引入 panic：花括号不配对/超多分支按不安全处理。
+    #[test]
+    fn grep_pattern_brace_expansion_is_fail_closed() {
+        let unclosed = guard_hit_kind("Grep", &json!({"query": "x", "include_pattern": "*.{env"}))
+            .expect("unclosed brace fails closed");
+        assert_eq!(unclosed.1, HitKind::Dynamic);
+        let many: String = (0..200)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let huge = guard_hit_kind(
+            "Grep",
+            &json!({"query": "x", "include_pattern": format!("*.{{{many}}}")}),
+        )
+        .expect("too many alternatives fails closed");
+        assert_eq!(huge.1, HitKind::Dynamic);
     }
 }
