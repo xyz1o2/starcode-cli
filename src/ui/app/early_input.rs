@@ -35,7 +35,7 @@ pub fn start_capturing() {
                                     // 捕获线程不能等待自己退出；终止进程前只发布停止状态。
                                     CAPTURING.store(false, Ordering::SeqCst);
                                     cleanup_terminal();
-                                    std::process::exit(130);
+                                    crate::utils::logging::flush_and_exit(130);
                                 }
                             }
                             crossterm::event::Event::Paste(text) => handle_paste(&buffer, &text),

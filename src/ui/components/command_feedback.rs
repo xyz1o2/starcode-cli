@@ -85,7 +85,7 @@ pub(crate) fn finish_command(
             .chat_history
             .iter()
             .skip(output_start)
-            .filter(|entry| !entry.is_welcome)
+            .filter(|entry| !entry.is_welcome && !is_command_card(entry))
             .count()
     } else {
         0
@@ -311,6 +311,33 @@ pub(crate) fn append_clear_result(state: &mut ChatState, saved: Option<&str>) {
         EntryStatus::Success,
         None,
     );
+}
+
+/// 追加一张“命令没有产出、但需要告诉用户”的提示卡片。
+///
+/// 提示本身不是会话内容：用 `command-card:` 分组，`is_session_history_entry`
+/// 会把它排除在保存/导出/恢复/模型上下文之外。`finish_command` 统计输出块时
+/// 也跳过命令卡片，因此这张提示不会让进度卡片显示成「1 段输出」。
+pub(crate) fn append_command_notice(state: &mut ChatState, canonical_name: &str, message: &str) {
+    let card_id = NEXT_CARD_ID.fetch_add(1, Ordering::Relaxed);
+    push_card(
+        state,
+        format!("{CARD_GROUP_PREFIX}{card_id}:notice:{canonical_name}"),
+        render_notice(&format!("/{canonical_name}"), canonical_name, message),
+        EntryStatus::Success,
+        None,
+    );
+}
+
+fn render_notice(invocation: &str, canonical_name: &str, message: &str) -> String {
+    card(
+        invocation,
+        "ui.command.card.status.completed",
+        &[
+            field("ui.command.card.result", message),
+            field("ui.command.card.next", &next_step(canonical_name)),
+        ],
+    )
 }
 
 pub(crate) fn is_command_card(entry: &ChatEntry) -> bool {

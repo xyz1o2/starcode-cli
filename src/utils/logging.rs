@@ -533,6 +533,16 @@ pub fn flush() {
     }
 }
 
+/// 先落盘异步日志队列，再以 `code` 退出进程。
+///
+/// `process::exit` 不走栈上析构，`AsyncLogWriter` 的 `Drop` 不会执行；
+/// 所有「命令内部直接退出」的路径都必须走这里，否则队列里最后一批
+/// agent/调试日志会丢。日志从未初始化时等价于一次纯 `exit`。
+pub fn flush_and_exit(code: i32) -> ! {
+    flush();
+    std::process::exit(code);
+}
+
 /// 因队列满或写线程已退出而丢弃的日志行数；日志从未启用时为 0。
 pub fn dropped_log_lines() -> u64 {
     match LOG_BACKEND.get() {
@@ -685,6 +695,23 @@ mod tests {
             temp.path().join("starcode_debug.log.1").exists(),
             "超过阈值后应由写线程完成轮转"
         );
+    }
+
+    /// `flush()` 在日志后端从未初始化时必须是 no-op：既不能 panic，也不能
+    /// 顺手启动写线程（`LOG_BACKEND` 由 `OnceLock` 持有，未初始化时保持 None）。
+    /// `flush_and_exit` 依赖这一点，退出路径才敢无条件调用。
+    #[test]
+    fn flush_is_a_noop_before_logging_initializes() {
+        let initialized_before = LOG_BACKEND.get().is_some();
+        flush();
+        assert_eq!(
+            LOG_BACKEND.get().is_some(),
+            initialized_before,
+            "flush 不得初始化写线程"
+        );
+        if !initialized_before {
+            assert_eq!(dropped_log_lines(), 0);
+        }
     }
 
     #[test]

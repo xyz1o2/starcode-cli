@@ -488,6 +488,13 @@ async fn handle_inline_confirm(
                 state.turn_tokens = 0;
                 state.cache_read_tokens = 0;
                 state.cache_creation_tokens = 0;
+                // 费用侧同样属于被清掉的会话：与 restore_session_history /
+                // restore_initial_session_state 保持同一口径。不清的话，空会话里
+                // `/cost` 还会提示上一个会话留下的未计价模型与累计金额。
+                state.total_cost = 0.0;
+                state.response_costs.clear();
+                state.response_models.clear();
+                state.unpriced_models.clear();
                 let _ = agent_tx
                     .send(crate::runtime::messages::AgentRequest::ResetSession)
                     .await;
@@ -6196,6 +6203,11 @@ mod tests {
             total_tokens: 17,
             ..Default::default()
         });
+        // 费用侧状态也属于旧会话：确认清空后必须一并归零/清空。
+        state.total_cost = 1.25;
+        state.response_costs.insert(3, 0.5);
+        state.response_models.insert(3, "old-model".to_string());
+        state.unpriced_models = vec!["custom-unpriced".to_string()];
         // 问题 3：/clear 前有一个后台子代理任务与正在查看的详情。
         state.active_agent_tasks.insert(
             "old-clear-task".to_string(),
@@ -6266,6 +6278,16 @@ mod tests {
         assert_eq!(state.current_session_title, None);
         assert_eq!(state.pending_clear_name, None);
         assert!(state.token_usage.is_none());
+        assert_eq!(state.total_cost, 0.0, "旧会话的累计费用必须归零");
+        assert!(
+            state.response_costs.is_empty(),
+            "在飞响应的费用缓存必须清空"
+        );
+        assert!(
+            state.response_models.is_empty(),
+            "响应对应的模型映射必须清空"
+        );
+        assert!(state.unpriced_models.is_empty(), "未计价模型提示必须清空");
         // 问题 3：子代理相关状态一并清空，旧任务被记为关闭。
         assert!(state.active_agent_tasks.is_empty());
         assert!(state.closed_subagent_tasks.contains("old-clear-task"));
