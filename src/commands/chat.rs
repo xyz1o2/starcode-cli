@@ -317,6 +317,7 @@ pub(crate) fn restore_session_history(
         .sum();
     state.response_costs.clear();
     state.response_models.clear();
+    state.unpriced_models.clear();
     state.complete_task_message_ids.clear();
     state.auto_continued_message_ids.clear();
     state.cache_warning_shown.clear();

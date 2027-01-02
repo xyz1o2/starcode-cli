@@ -132,6 +132,9 @@ pub struct ChatState {
     pub total_cost: f64,
     /// 每个逻辑请求内已收到的所有真实 provider 响应费用。
     pub response_costs: HashMap<u64, f64>,
+    /// 本会话中因没有可靠单价而未计价的模型名（去重、保持出现顺序）。
+    /// `/cost` 据此在费用不可用时提示用户到 `model-pricing.json` 配置单价。
+    pub unpriced_models: Vec<String>,
     /// 逻辑请求开始时固定的模型，用于避免中途切换模型影响已发出的响应计价。
     pub response_models: HashMap<u64, String>,
     /// 会话创建时刻，用于状态栏展示会话耗时（running duration）
@@ -1123,6 +1126,7 @@ impl ChatState {
             turn_tokens: 0,
             total_cost: 0.0,
             response_costs: HashMap::new(),
+            unpriced_models: Vec::new(),
             response_models: HashMap::new(),
             session_started_at: Instant::now(),
             last_token_time: None,

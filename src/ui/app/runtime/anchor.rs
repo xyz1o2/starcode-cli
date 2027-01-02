@@ -148,6 +148,7 @@ pub(super) fn restore_initial_session_state(
         .sum();
     state.response_costs.clear();
     state.response_models.clear();
+    state.unpriced_models.clear();
 
     if state.chat_history.len() > 1 {
         state

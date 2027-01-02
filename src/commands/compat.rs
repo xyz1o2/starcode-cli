@@ -42,6 +42,19 @@ pub async fn cost(mut ctx: CommandContext<'_>, _args: Vec<String>) -> CommandRes
         lines.push(format!("- Estimated cost: ${:.6}", ctx.state.total_cost));
     } else {
         lines.push("- Estimated cost: unavailable".to_string());
+        // 所有调用都是未知模型时明确告诉用户去哪里配单价，而不是只显示 unavailable。
+        if !ctx.state.unpriced_models.is_empty() {
+            lines.push(
+                crate::core::i18n::t1("cmd.cost.pricing_hint")
+                    .replace("{models}", &ctx.state.unpriced_models.join(", "))
+                    .replace(
+                        "{path}",
+                        &crate::core::config::storage::Storage::model_pricing_path()
+                            .display()
+                            .to_string(),
+                    ),
+            );
+        }
     }
     lines.push("- Tip: use /stats session for session counters.".to_string());
 
@@ -973,6 +986,54 @@ mod tests {
         let out = last(&state);
         assert!(out.contains("Token usage: unavailable"), "{out}");
         assert!(out.contains("Estimated cost: unavailable"), "{out}");
+        // 没有任何未计价模型时不该冒出配置提示。
+        assert!(!out.contains("model-pricing.json"), "{out}");
+    }
+
+    /// 全部调用都是未知模型时，除了 unavailable 还要给出可配置单价的文件路径。
+    #[tokio::test]
+    async fn cost_points_to_pricing_file_when_all_calls_are_unpriced_models() {
+        struct ConfigDirGuard(Option<std::ffi::OsString>);
+        impl Drop for ConfigDirGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+                    None => std::env::remove_var("STAR_CONFIG_DIR"),
+                }
+            }
+        }
+
+        let config_dir = tempfile::tempdir().expect("temp config dir");
+        let _guard = ConfigDirGuard(std::env::var_os("STAR_CONFIG_DIR"));
+        std::env::set_var("STAR_CONFIG_DIR", config_dir.path());
+        let expected_path = crate::core::config::storage::Storage::model_pricing_path()
+            .display()
+            .to_string();
+
+        let (mut state, tx, _rx) = ctx_parts();
+        state.token_usage = Some(crate::types::StarUsage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            ..Default::default()
+        });
+        state.total_cost = 0.0;
+        state.unpriced_models = vec!["my-custom-model".to_string()];
+
+        cost(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let out = last(&state);
+        assert!(out.contains("- Estimated cost: unavailable"), "{out}");
+        assert!(out.contains("my-custom-model"), "{out}");
+        assert!(out.contains(&expected_path), "{out}");
     }
 
     // ── 走模型的评审类命令 ──────────────────────────────────────

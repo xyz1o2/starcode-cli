@@ -1066,6 +1066,7 @@
   "cmd.tools.description": "列出可用工具",
   "cmd.stats.description": "显示会话统计",
   "cmd.cost.description": "显示 token 用量和费用信息",
+  "cmd.cost.pricing_hint": "以下模型没有可靠单价：{models}。可在 {path} 中添加单价配置。",
   "cmd.review.description": "发起代码审查任务（只读）",
   "cmd.code_review.description": "严格代码审查：正确性、缺陷和安全",
   "cmd.security_review.description": "对当前变更进行安全审计",
