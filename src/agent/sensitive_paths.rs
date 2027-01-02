@@ -43,6 +43,13 @@
 //!     未绑定变量按动态命中。因此 `find . -exec cat {} +`、
 //!     `find . -execdir cat {} +`、`fd -x cat {}`、`find . -exec cat .env \;`
 //!     命中；`find . -name '*.rs' -exec cat {} +`、`fd -e rs -x cat {}` 不命中。
+//!   * `xargs`：按其后的目标命令判定（失败关闭）。先扫一遍全部字面量参数，
+//!     敏感路径（含 `-a FILE`/`--arg-file` 的取值）返回具体类别；目标是只读命令
+//!     （`READ_ONLY_EXEC_TARGETS`）或纯输出命令时放行，但管道上一段若是没有
+//!     安全过滤器的 `find`/`fd`（`find . | xargs cat`），只读目标也按动态命中；
+//!     目标是写/非只读命令（`rm`/`sh`/`python`...）、没有目标命令（`xargs -0`）
+//!     或目标含展开（`xargs $CMD`）一律动态命中且不可保存。目标之后的参数按
+//!     只读内容策略检查（`xargs cat $FILE` 动态命中）。解释器 `-c` 字符串递归解析。
 //!   * 通配列表本身若可能匹配敏感文件名（`*`、`*.env` 等）仍按动态命中；
 //!     `for d in src/*/` 这类目录通配不视为敏感列表，`$d` 在只读命令里可用。
 //!   * 解析失败、语法错误、超过长度/节点/子命令/嵌套上限一律按动态命中（失败关闭）。
@@ -321,6 +328,7 @@ fn command_hit_depth(command: &str, depth: usize) -> Option<&'static str> {
         last_substitution_strict: false,
         last_substitution_unbound: false,
         unsafe_dynamic: 0,
+        pipeline_input_unguarded: false,
     };
     let mut bindings = Bindings::default();
     analyzer.visit(root, &mut bindings)
@@ -349,6 +357,9 @@ struct Analyzer<'a> {
     /// 用于判断「能否为这条命令保存窄授权」：为 0 时同一条命令的重复执行
     /// 行为是确定的，可以按完全相同的命令保存授权。
     unsafe_dynamic: usize,
+    /// 管道上一段是否是「没有安全过滤器的 `find`/`fd`」：紧随其后的 `xargs`
+    /// 收到的是任意文件名（含 `.env`），只读目标也不能直接放行。
+    pipeline_input_unguarded: bool,
 }
 
 impl<'a> Analyzer<'a> {
@@ -374,6 +385,7 @@ impl<'a> Analyzer<'a> {
                 self.visit_children(node, &mut inner)
             }
             "redirected_statement" => self.visit_redirected_statement(node, bindings),
+            "pipeline" => self.visit_pipeline(node, bindings),
             "test_command" => self.visit_test_command(node, bindings),
             "heredoc_redirect" => self.visit_heredoc(node, bindings),
             "file_redirect" => self.visit_file_redirect(node, bindings, ArgPolicy::Strict),
@@ -435,6 +447,159 @@ impl<'a> Analyzer<'a> {
             }
         }
         None
+    }
+
+    /// `a | b | c`：各段独立检查。`xargs` 段需要知道「管道上游」是否出现了没有
+    /// 安全过滤器的 `find`/`fd`（`find . | xargs cat` 的 `cat` 会读到任意文件），
+    /// 所以逐段记录；标记会沿管道向后传递（`find . | head | xargs cat` 仍命中）。
+    fn visit_pipeline(
+        &mut self,
+        node: tree_sitter::Node,
+        bindings: &mut Bindings,
+    ) -> Option<&'static str> {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        let mut pending = self.pipeline_input_unguarded;
+        for child in children {
+            if !child.is_named() {
+                continue;
+            }
+            let before = self.pipeline_input_unguarded;
+            self.pipeline_input_unguarded = pending;
+            let hit = self.visit(child, bindings);
+            if let Some(hit) = hit {
+                return Some(hit);
+            }
+            // 标记沿管道向后传递：`find . | head | xargs cat` 的 head 仍在传递
+            // 文件名，不能因为中间多了一段就放行（失败关闭）。
+            pending = pending || self.pipeline_output_unguarded(child);
+            // 恢复进入管道前的状态，避免把管道内部的标记泄漏到外层。
+            self.pipeline_input_unguarded = before;
+        }
+        None
+    }
+
+    /// 管道某一段的输出是否是「没有安全过滤器的 `find`/`fd` 列出的任意文件名」。
+    /// 只认字面量命令名（含包装命令剥离）；其它来源（`ls`、`cat`、变量命令等）
+    /// 一律视为未标记。
+    fn pipeline_output_unguarded(&self, node: tree_sitter::Node) -> bool {
+        let mut current = node;
+        loop {
+            match current.kind() {
+                "redirected_statement" => match current.child_by_field_name("body") {
+                    Some(body) => current = body,
+                    None => return false,
+                },
+                "pipeline" => {
+                    let mut cursor = current.walk();
+                    match current.named_children(&mut cursor).last() {
+                        Some(child) => current = child,
+                        None => return false,
+                    }
+                }
+                "command" => break,
+                _ => return false,
+            }
+        }
+        let mut args: Vec<tree_sitter::Node> = Vec::new();
+        let mut cursor = current.walk();
+        let children: Vec<_> = current.children(&mut cursor).collect();
+        for (index, child) in children.iter().enumerate() {
+            if current.field_name_for_child(index as u32) == Some("argument") {
+                args.push(*child);
+            }
+        }
+        let Some(name) = command_base_name(current, self.source) else {
+            return false;
+        };
+        let (unwrapped, rest) = self.unwrap_wrappers(&name, args);
+        let base = unwrapped.rsplit(['/', '\\']).next().unwrap_or(&unwrapped);
+        if !matches!(base, "find" | "fd") {
+            return false;
+        }
+        !self.find_has_safe_filter(base == "fd", &rest)
+    }
+
+    /// xargs 的解释器目标（`xargs sh -c '<字符串>'`）：找到 `-c` 后的字符串，
+    /// 字面量递归解析；字符串含展开返回 `Some(DYNAMIC)`，没有 `-c` 返回 `None`
+    /// （由调用方按普通非只读目标处理）。
+    fn check_xargs_interpreter(&mut self, tail: &[tree_sitter::Node]) -> Option<&'static str> {
+        let mut want = false;
+        for arg in tail {
+            let text = self.text(*arg);
+            if want {
+                return match self.literal_text(*arg) {
+                    Some(lit) => command_hit_depth(&lit, self.depth + 1),
+                    None => Some(DYNAMIC),
+                };
+            }
+            if text == "-c"
+                || (text.starts_with('-') && !text.starts_with("--") && text.contains('c'))
+            {
+                want = true;
+            }
+        }
+        None
+    }
+
+    /// `find`/`fd` 是否带「不可能匹配敏感文件名」的安全过滤器，且没有被
+    /// `-o`/`-or`/`-not`/`!`/`,` 破坏约束。只看过滤器本身，不关心 exec 段。
+    fn find_has_safe_filter(&self, is_fd: bool, args: &[tree_sitter::Node]) -> bool {
+        let literal = |index: usize| -> Option<String> {
+            args.get(index).and_then(|arg| self.literal_text(*arg))
+        };
+        let mut has_safe_filter = false;
+        let mut filter_unsafe = false;
+        let mut index = 0;
+        while index < args.len() {
+            let Some(text) = literal(index) else {
+                index += 1;
+                continue;
+            };
+            match text.as_str() {
+                "-o" | "-or" | "-not" | "!" | "," if !is_fd => {
+                    filter_unsafe = true;
+                    index += 1;
+                }
+                "-name" | "-iname" | "-path" | "-ipath" | "-lname" | "-ilname" => {
+                    match literal(index + 1) {
+                        Some(pattern) if glob_pattern_is_safe(&pattern) => {
+                            has_safe_filter = true;
+                        }
+                        _ => filter_unsafe = true,
+                    }
+                    index += 2;
+                }
+                "-e" | "--extension" if is_fd => {
+                    match literal(index + 1) {
+                        Some(ext) if fd_extension_is_safe(&ext) => {
+                            has_safe_filter = true;
+                        }
+                        _ => filter_unsafe = true,
+                    }
+                    index += 2;
+                }
+                text if is_fd && text.starts_with("--extension=") => {
+                    if fd_extension_is_safe(&text["--extension=".len()..]) {
+                        has_safe_filter = true;
+                    } else {
+                        filter_unsafe = true;
+                    }
+                    index += 1;
+                }
+                "-g" | "--glob" if is_fd => {
+                    match literal(index + 1) {
+                        Some(pattern) if glob_pattern_is_safe(&pattern) => {
+                            has_safe_filter = true;
+                        }
+                        _ => filter_unsafe = true,
+                    }
+                    index += 2;
+                }
+                _ => index += 1,
+            }
+        }
+        has_safe_filter && !filter_unsafe
     }
 
     fn visit_children(
@@ -852,6 +1017,11 @@ impl<'a> Analyzer<'a> {
             }
         }
 
+        // xargs：按其后的目标命令判定（`find . | xargs cat` 这类管道）。
+        if base == "xargs" {
+            return self.check_xargs(&args, &command_bindings);
+        }
+
         // 参数：字面量一律查敏感；含展开的按命令类别判定。
         let mut literal_args: Vec<String> = Vec::new();
         let mut all_literal = true;
@@ -1267,6 +1437,153 @@ impl<'a> Analyzer<'a> {
         None
     }
 
+    /// `xargs` 的目标命令判定（失败关闭，宁可多问一次）。
+    ///
+    /// 规则：
+    /// - 先扫一遍全部字面量参数（含目标之后的参数）：字面量敏感路径返回具体
+    ///   类别（`xargs cat .env`、`xargs -a .env cat`、`xargs sh -c 'cat .env'`）；
+    /// - 跳过 xargs 自己的选项（`-0`/`--null`、`-r`、`-n N`、`-P N`、`-I R`、
+    ///   `-L N`、`-d C`、`-E EOF`、`-a FILE`、`-t`、`-p`、`--` 等，只跳不解释语义），
+    ///   之后第一个非选项参数是目标命令名；
+    /// - 没有目标命令（`find . | xargs`、`xargs -0`）或目标命令含展开（`xargs $CMD`、
+    ///   `xargs $(echo cat)`）：动态命中且不可保存；
+    /// - 目标是纯输出命令（`echo`/`printf`/...）：放行；
+    /// - 目标是只读命令（`READ_ONLY_EXEC_TARGETS`）：放行；但管道上一段是没有
+    ///   安全过滤器的 `find`/`fd`（`find . | xargs cat`）时，目标会读到任意
+    ///   文件名（含 `.env`），按动态命中且不可保存；
+    /// - 目标是其它命令（`rm`/`mv`/`chmod`/`sh`/`python`/`find`...）：动态命中
+    ///   且不可保存；
+    /// - 目标之后的参数按只读内容策略检查（`xargs cat $FILE` 动态命中；
+    ///   `xargs cat` 的 `{}` 占位符是 xargs 语义，不触发）；
+    /// - xargs 自身选项里的动态展开按动态命中且不可保存。
+    ///   解释器目标（`sh -c '...'`）不在只读清单里，直接按动态命中；其中的
+    ///   字面量敏感路径（`xargs sh -c 'cat .env'`）由第一遍返回具体类别。
+    fn check_xargs(
+        &mut self,
+        args: &[tree_sitter::Node],
+        bindings: &Bindings,
+    ) -> Option<&'static str> {
+        let upstream_unguarded = std::mem::take(&mut self.pipeline_input_unguarded);
+        let mut texts: Vec<Option<String>> = Vec::with_capacity(args.len());
+        for arg in args {
+            texts.push(self.literal_text(*arg));
+        }
+        let literal =
+            |index: usize| -> Option<&str> { texts.get(index).and_then(|value| value.as_deref()) };
+
+        // 第一遍：整条命令的字面量参数（含目标之后的参数）查敏感文件名，
+        // `xargs cat .env` / `xargs -a .env cat` / `xargs sh -c 'cat .env'`
+        // 归为直接敏感命中而不是泛泛的动态命中。
+        for text in texts.iter().flatten() {
+            if let Some(kind) = check_literal_path(text) {
+                return Some(kind);
+            }
+            // `-a.env` / `-I.env` 这类短选项紧贴取值的写法：取值也是被访问的路径。
+            if let Some(value) = xargs_short_option_value(text) {
+                if let Some(kind) = check_literal_path(value) {
+                    return Some(kind);
+                }
+            }
+        }
+
+        // 定位目标命令：跳过 xargs 选项，并标记选项里的动态展开。
+        let mut index = 0;
+        let mut options_dynamic = false;
+        while index < texts.len() {
+            let Some(text) = literal(index) else {
+                // 选项位置出现未绑定变量 / 命令替换（`xargs $CMD`、`xargs $(echo cat)`）：
+                // 目标命令无法静态判断，不可保存授权。
+                if let Some(hit) = self.check_arg(args[index], bindings, ArgPolicy::Strict) {
+                    if hit == DYNAMIC {
+                        self.unsafe_dynamic += 1;
+                    }
+                    return Some(hit);
+                }
+                self.unsafe_dynamic += 1;
+                return Some(DYNAMIC);
+            };
+            if text == "--" {
+                index += 1;
+                break;
+            }
+            if text.starts_with('-') && text.len() > 1 {
+                let takes_value = xargs_option_takes_value(text);
+                index += 1;
+                if takes_value && index < texts.len() {
+                    if texts[index].is_none() {
+                        // `-a $FILE` / `-I $TAG` 等：取值含展开，按动态命中。
+                        options_dynamic = true;
+                        if let Some(hit) =
+                            self.check_arg(args[index], bindings, ArgPolicy::ReadOnlyContent)
+                        {
+                            if hit == DYNAMIC {
+                                self.unsafe_dynamic += 1;
+                            }
+                            return Some(hit);
+                        }
+                    }
+                    index += 1;
+                }
+                continue;
+            }
+            break;
+        }
+
+        if options_dynamic {
+            self.unsafe_dynamic += 1;
+            return Some(DYNAMIC);
+        }
+
+        // 没有目标命令（`find . | xargs`、`xargs -0`）：默认目标不确定。
+        let Some(target) = texts.get(index).and_then(|value| value.as_deref()) else {
+            self.unsafe_dynamic += 1;
+            return Some(DYNAMIC);
+        };
+        let target_base = target.rsplit(['/', '\\']).next().unwrap_or(target);
+        if PURE_OUTPUT_COMMANDS.contains(&target_base) {
+            return None;
+        }
+        if !READ_ONLY_EXEC_TARGETS.contains(&target_base) {
+            // 解释器目标：`xargs sh -c 'cat .env'` 的 `-c` 字符串递归解析，
+            // 内部命中具体类别就返回它（`Some(".env")`）；字符串含展开或无法
+            // 静态解析时动态命中且不可保存。
+            if SHELL_INTERPRETERS.contains(&target_base) {
+                if let Some(hit) = self.check_xargs_interpreter(&args[index + 1..]) {
+                    if hit == DYNAMIC {
+                        self.unsafe_dynamic += 1;
+                    }
+                    return Some(hit);
+                }
+            }
+            // 目标是写/非只读命令（`ls | xargs rm`、`find . | xargs sh -c '...'`）：
+            // 可能作用于任意文件（含 `.env`），不可保存授权。
+            self.unsafe_dynamic += 1;
+            return Some(DYNAMIC);
+        }
+
+        // 目标之后的参数：字面量已在第一遍查过，这里只查动态展开
+        // （`xargs cat $FILE`、`xargs grep $(echo x)`）。`{}` 是 xargs 占位符，
+        // 不是文件路径，字面量查不出东西，自然不触发。
+        for arg in &args[index + 1..] {
+            if self.literal_text(*arg).is_none() {
+                if let Some(hit) = self.check_arg(*arg, bindings, ArgPolicy::ReadOnlyContent) {
+                    if hit == DYNAMIC && upstream_unguarded {
+                        // 来源是无过滤器的 find/fd：命令替换即使确定性也不可保存。
+                        self.unsafe_dynamic += 1;
+                    }
+                    return Some(hit);
+                }
+            }
+        }
+        if upstream_unguarded {
+            // 管道上一段是没有安全过滤器的 `find`/`fd`：`cat` 会读到列出的任意
+            // 文件名（含 `.env`），不能按只读放行。
+            self.unsafe_dynamic += 1;
+            return Some(DYNAMIC);
+        }
+        None
+    }
+
     fn visit_test_command(
         &mut self,
         node: tree_sitter::Node,
@@ -1632,6 +1949,52 @@ fn decode_ansi_c(text: &str) -> String {
     out
 }
 
+/// xargs 选项是否要吞掉下一个参数作为取值。
+///
+/// 覆盖 GNU/BSD 的常用写法（`-n N`、`-P N`、`-I R`、`-L N`、`-d C`、`-E EOF`、
+/// `-a FILE`、`-s N` 以及对应的 `--max-args=` 等长选项）；`--` 单独处理。
+/// 不做精确语义，只保证目标命令名不会被当成取值跳过。
+fn xargs_option_takes_value(option: &str) -> bool {
+    const SHORT_WITH_VALUE: [&str; 11] = [
+        "-n", "-P", "-I", "-L", "-l", "-d", "-E", "-e", "-a", "-s", "-J",
+    ];
+    if SHORT_WITH_VALUE.contains(&option) {
+        return true;
+    }
+    matches!(
+        option,
+        "--max-args"
+            | "--max-procs"
+            | "--replace"
+            | "--max-lines"
+            | "--max-chars"
+            | "--delimiter"
+            | "--eof"
+            | "--arg-file"
+            | "--process-slot-var"
+    )
+}
+
+/// 短选项紧贴取值的写法（`-a.env`、`-n1`、`-I{}`）：返回选项后的取值文本。
+/// 只识别会吞取值的短选项；其它返回 `None`。
+fn xargs_short_option_value(text: &str) -> Option<&str> {
+    if text.len() <= 2 || !text.starts_with('-') || text.starts_with("--") {
+        return None;
+    }
+    let mut chars = text.char_indices();
+    chars.next()?; // '-'
+    let (offset, flag) = chars.next()?;
+    let flag = format!("-{flag}");
+    if matches!(
+        flag.as_str(),
+        "-n" | "-P" | "-I" | "-L" | "-l" | "-d" | "-E" | "-e" | "-a" | "-s" | "-J"
+    ) {
+        Some(&text[offset + 1..])
+    } else {
+        None
+    }
+}
+
 /// 取 `$X` / `${X}` / `${X[...]}` 的变量名。
 fn variable_name_of(node: tree_sitter::Node, source: &str) -> Option<String> {
     let mut cursor = node.walk();
@@ -1746,6 +2109,7 @@ pub fn dynamic_grantable(command: &str) -> bool {
         last_substitution_strict: false,
         last_substitution_unbound: false,
         unsafe_dynamic: 0,
+        pipeline_input_unguarded: false,
     };
     let mut bindings = Bindings::default();
     let hit = analyzer.visit(root, &mut bindings);
@@ -2479,9 +2843,113 @@ mod tests {
             assert!(command_hit(command).is_some(), "应命中：{command}");
             assert!(!dynamic_grantable(command), "不可保存：{command}");
         }
-        // xargs 不在 check_find_actions 范围内（未扩大改动面，记录在报告）
-        assert_eq!(command_hit("find . | xargs cat"), None);
-        assert_eq!(command_hit("ls | xargs rm"), None);
+        // xargs 已纳入（见 check_xargs 与 xargs_pipeline_boundaries）：
+        // 管道上一段是没有安全过滤器的 find，只读目标 cat 也不能放行。
+        assert_eq!(command_hit("find . | xargs cat"), Some(DYNAMIC));
+        assert!(!dynamic_grantable("find . | xargs cat"));
+        assert_eq!(command_hit("ls | xargs rm"), Some(DYNAMIC));
+        assert!(!dynamic_grantable("ls | xargs rm"));
+    }
+
+    /// `xargs` 管道边界：按其后的目标命令判定（失败关闭）。
+    /// 只读/纯输出目标 + 来源受约束时放行；写目标、无目标、动态目标、参数展开、
+    /// 字面量敏感路径与无过滤器 find/fd 来源一律命中且不可保存。
+    #[test]
+    fn xargs_pipeline_boundaries() {
+        // 放行：只读/纯输出目标，且来源不是无过滤器的 find/fd
+        for command in [
+            "find . -name '*.rs' | xargs cat",
+            "find . -name '*.rs' -type f | xargs grep -n foo",
+            "ls | xargs wc -l",
+            "ls | xargs echo",
+            "ls | xargs printf '%s\\n'",
+            "find . -name '*.rs' -print0 | xargs -0 cat",
+            "find . -name '*.rs' -print0 | xargs -0 -r wc -l",
+            "ls | xargs -n 1 -P 4 cat",
+            "ls | xargs -I {} cat {}",
+            "xargs cat < list",
+            "cat list | xargs head -n 5",
+            "find . -name '*.rs' -exec cat {} + | xargs cat",
+            "sudo xargs cat",
+        ] {
+            assert_eq!(command_hit(command), None, "应放行：{command}");
+        }
+        // 命中且不可保存
+        for command in [
+            "find . | xargs cat",
+            "find . | xargs head -n 5",
+            "find . | xargs -0 cat",
+            "find . | head -n 5 | xargs cat",
+            "find . | wc -l | xargs cat",
+            "fd | xargs cat",
+            "fd . | xargs cat",
+            "find . ! -name '*.rs' | xargs cat",
+            "find . -name '*.rs' -o -name '*.env' | xargs cat",
+            "find . -exec cat {} + | xargs cat",
+            "ls | xargs rm",
+            "ls | xargs rm -rf",
+            "ls | xargs mv dest",
+            "ls | xargs chmod 600",
+            "ls | xargs sh -c 'cat .env'",
+            "find . | xargs sh -c 'rm -rf {}'",
+            "ls | xargs python script.py",
+            "ls | xargs find . -name '*.rs'",
+            "xargs $CMD",
+            "xargs $(echo cat)",
+            "find . | xargs",
+            "xargs -0",
+            "xargs -a $FILE cat",
+            "find . | xargs cat $FILE",
+            "find . | xargs grep $PAT",
+            "find . | xargs cat $(echo x)",
+            "find . | xargs -- cat",
+        ] {
+            assert!(command_hit(command).is_some(), "应命中：{command}");
+            assert!(!dynamic_grantable(command), "不可保存：{command}");
+        }
+        // 字面量敏感路径：归为直接敏感命中（HitKind::Sensitive）
+        for (command, expected) in [
+            ("xargs cat .env", ".env"),
+            ("xargs -a .env cat", ".env"),
+            ("xargs --arg-file=.env cat", ".env"),
+            ("xargs -a config/.env wc -l", ".env"),
+            ("xargs -a.env cat", ".env"),
+            ("ls | xargs cat .env", ".env"),
+            ("ls | xargs grep -f .env", ".env"),
+            ("xargs sh -c 'cat .env'", ".env"),
+            (
+                "find . -name '*.rs' | xargs grep secret id_rsa",
+                SSH_KEY_KIND,
+            ),
+        ] {
+            assert_eq!(command_hit(command), Some(expected), "{command}");
+            assert_eq!(
+                guard_hit_kind("Bash", &json!({"command": command})).map(|(_, k)| k),
+                Some(HitKind::Sensitive),
+                "{command}"
+            );
+        }
+        // 命中类别：无过滤器 find 来源与写目标/无目标/动态目标是 Dynamic
+        for command in [
+            "find . | xargs cat",
+            "ls | xargs rm",
+            "find . | xargs",
+            "xargs $CMD",
+            "find . | xargs cat $FILE",
+        ] {
+            assert_eq!(
+                guard_hit_kind("Bash", &json!({"command": command})).map(|(_, k)| k),
+                Some(HitKind::Dynamic),
+                "{command}"
+            );
+        }
+        // xargs 选项解析：带取值选项后面的第一个非选项参数是目标命令
+        assert_eq!(command_hit("ls | xargs -n 1 echo"), None);
+        assert_eq!(command_hit("ls | xargs -P 4 -L 2 echo"), None);
+        assert_eq!(command_hit("ls | xargs -d '\\n' wc -l"), None);
+        assert_eq!(command_hit("ls | xargs -- echo"), None);
+        // `-I {}` 的 `{}` 是占位符，不是文件路径
+        assert_eq!(command_hit("ls | xargs -I {} cat {}"), None);
     }
 
     #[test]
