@@ -121,6 +121,17 @@ impl Storage {
         Self::global_star_dir().join("model-cache.json")
     }
 
+    /// 模型单价覆盖文件：`~/.star/model-pricing.json`（遵循 `STAR_CONFIG_DIR`）。
+    ///
+    /// 独立成文件而不是塞进 `settings.json` / `user-settings.json`：它只被 `/cost`
+    /// 计价读取，按 mtime 热加载，与 settings 的合并优先级无关；两种设置的
+    /// `UserSettings` / `ProjectSettings` 反序列化也会忽略未知字段，放进去只能
+    /// 绕过既有加载链路单独再读一次，不更省事。格式见
+    /// `core::config::model_pricing` 与 docs 第 2 章。
+    pub fn model_pricing_path() -> PathBuf {
+        Self::global_star_dir().join("model-pricing.json")
+    }
+
     /// 模型自调覆盖层的持久化落点，见 `core::self_tuning`。
     ///
     /// 刻意与 `settings.json` 分开：覆盖层是**运行中**生效的临时覆盖，

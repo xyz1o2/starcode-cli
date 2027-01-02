@@ -1114,10 +1114,15 @@ pub async fn handle_stream_update(
                     .map(String::as_str)
                     .unwrap_or(state.current_model.as_str());
                 // 未知模型没有可靠单价时返回 None：不累加、不编造金额，
-                // 界面费用显示按「没有已计价响应」处理（/cost 显示 unavailable）。
+                // 界面费用显示按「没有已计价响应」处理（/cost 显示 unavailable），
+                // 并记下模型名让 /cost 提示用户去 model-pricing.json 配置单价。
                 if let Some(response_cost) = crate::ui::utils::cost::compute_response_cost(u, model)
                 {
                     *state.response_costs.entry(message_id).or_insert(0.0) += response_cost;
+                } else if !model.trim().is_empty()
+                    && !state.unpriced_models.iter().any(|known| known == model)
+                {
+                    state.unpriced_models.push(model.to_string());
                 }
 
                 // 只有具备明确来源的缓存遥测才能触发提示；缺失字段的零值不表示缓存未命中。

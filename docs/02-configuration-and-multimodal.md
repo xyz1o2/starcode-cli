@@ -119,6 +119,32 @@ export STAR_VISION_BRIDGE='{"local/text-model":"vision-model"}'
 
 视觉请求有 120 秒超时，失败不会清除历史原图；成功描述在 client 内按端点、视觉模型和消息内容缓存，最多 32 条，避免工具循环反复识图。原图仍随历史保留，以支持后续切模型和重试。视觉描述可能遗漏细节，并不等于主模型直接看到了图片，也不是仅做 OCR。
 
+### 模型单价本地覆盖
+
+`/cost`、`/cost-breakdown` 与状态栏的费用估算默认使用内置静态单价表（按模型名子串匹配）。聚合网关、自建代理或新发布模型无法对应到内置规则时，可在 `~/.star/model-pricing.json`（设置 `STAR_CONFIG_DIR` 时为该目录下的 `model-pricing.json`）中覆盖或补充单价，**无需重启**：文件按修改时间热加载，运行中改动会在下一次计价时生效。
+
+```json
+{
+  "models": {
+    "openrouter/anthropic/claude-3.5-sonnet": {
+      "input": 3.0,
+      "output": 15.0,
+      "cache_read": 0.3,
+      "cache_write": 3.75
+    },
+    "my-gateway/qwen-max": { "input": 1.2, "output": 4.8 }
+  },
+  "aliases": {
+    "my-gateway/claude": "claude-3.5-sonnet"
+  }
+}
+```
+
+- 单价单位为 `$ / 1M tokens`。`input`、`output` 必填；`cache_read`、`cache_write` 可省略，省略时按模型名的内置缓存规则推算（如 claude 读 10%、写 125%），未知名称按与 `input` 相同。
+- 查找顺序：覆盖文件中的精确模型名 → 去掉 provider 前缀后的模型名（`a/b/c` 依次尝试 `a/b/c`、`b/c`、`c`）→ 别名（解析一跳）→ 内置静态表 → 未知。名称比较不区分大小写。
+- 单条非法条目（缺 `input`/`output`、负数、类型错误）被跳过；文件不存在或整体不是合法 JSON 时静默回退内置静态表（调试日志记一行 `[COST]`）。格式与 `settings.json` 一致，允许 `//`、`/* */` 注释与 UTF-8 BOM。
+- 未配置单价且不在静态表中的模型不估算金额，`/cost` 显示 `Estimated cost: unavailable` 并列出模型名与该文件路径。
+
 ### 流式空闲超时
 
 默认连续 300 秒没有 provider 事件时结束等待；可通过 `STAR_STREAM_IDLE_SECS` 设置正整数秒数。显式设置的 30 秒仍然是 30 秒。此阈值是事件间隔，不是整个回答的总时长。

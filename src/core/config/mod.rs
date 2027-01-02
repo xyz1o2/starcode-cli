@@ -5,6 +5,7 @@ pub mod external_configs;
 pub mod history_store;
 pub mod json_with_comments;
 pub mod migration;
+pub mod model_pricing;
 pub mod models;
 pub mod project_scaffold;
 pub mod provider_resolution;

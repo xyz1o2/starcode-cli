@@ -6658,3 +6658,67 @@ fn partial_completion_card_shows_its_own_label() {
     assert!(!text.contains("PARTIAL COMPLETION"), "{text}");
     assert!(text.contains("budget exhausted"), "{text}");
 }
+
+/// 未知模型未计价时记下模型名（去重），`/cost` 据此提示去 model-pricing.json 配单价。
+#[tokio::test]
+async fn unknown_model_usage_records_unpriced_model_without_inventing_cost() {
+    struct ConfigDirGuard(Option<std::ffi::OsString>);
+    impl Drop for ConfigDirGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+                None => std::env::remove_var("STAR_CONFIG_DIR"),
+            }
+        }
+    }
+
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let _guard = ConfigDirGuard(std::env::var_os("STAR_CONFIG_DIR"));
+    std::env::set_var("STAR_CONFIG_DIR", config_dir.path());
+
+    let mut state = ChatState::test_fixture();
+    let (agent_tx, _agent_rx) = mpsc::channel(1);
+    let message_id = 77;
+    let usage = crate::types::StarUsage {
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        total_tokens: 120,
+        ..Default::default()
+    };
+
+    handle_stream_update(
+        &mut state,
+        StreamMessage::Start {
+            message_id,
+            kind: StreamStartKind::UserTurn {
+                model: "my-gateway/unknown-model".to_string(),
+            },
+        },
+        &agent_tx,
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        handle_stream_update(
+            &mut state,
+            StreamMessage::TokenCount {
+                message_id,
+                tokens: usage.total_tokens,
+                usage: Some(usage.clone()),
+            },
+            &agent_tx,
+        )
+        .await
+        .unwrap();
+    }
+    handle_stream_update(&mut state, StreamMessage::Done { message_id }, &agent_tx)
+        .await
+        .unwrap();
+
+    assert_eq!(state.total_cost, 0.0);
+    assert!(!state.response_costs.contains_key(&message_id));
+    assert_eq!(
+        state.unpriced_models,
+        vec!["my-gateway/unknown-model".to_string()]
+    );
+}

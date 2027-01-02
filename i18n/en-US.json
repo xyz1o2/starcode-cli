@@ -1066,6 +1066,7 @@
   "cmd.tools.description": "List available tools",
   "cmd.stats.description": "Show session statistics",
   "cmd.cost.description": "Show token usage and cost info",
+  "cmd.cost.pricing_hint": "No reliable pricing for {models}. Add rates for these models in {path} to price them.",
   "cmd.review.description": "Initiate code review task (read-only)",
   "cmd.code_review.description": "Strict code review for correctness, bugs, and security",
   "cmd.security_review.description": "Security audit for the current changes",

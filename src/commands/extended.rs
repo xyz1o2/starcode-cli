@@ -404,6 +404,18 @@ pub async fn debug_tokens(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Co
     }
     if ctx.state.total_cost > 0.0 {
         lines.push(format!("  Estimated cost: ${:.6}", ctx.state.total_cost));
+    } else if !ctx.state.unpriced_models.is_empty() {
+        lines.push("  Estimated cost: unavailable".to_string());
+        lines.push(
+            crate::core::i18n::t1("cmd.cost.pricing_hint")
+                .replace("{models}", &ctx.state.unpriced_models.join(", "))
+                .replace(
+                    "{path}",
+                    &crate::core::config::storage::Storage::model_pricing_path()
+                        .display()
+                        .to_string(),
+                ),
+        );
     }
     push_msg(&mut ctx, lines.join("\n"));
     Ok(())
@@ -638,6 +650,20 @@ pub async fn cost_cmd(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Comman
     }
     if ctx.state.total_cost > 0.0 {
         lines.push(format!("  Estimated cost: ${:.6}", ctx.state.total_cost));
+    } else {
+        lines.push("  Estimated cost: unavailable".to_string());
+        if !ctx.state.unpriced_models.is_empty() {
+            lines.push(
+                crate::core::i18n::t1("cmd.cost.pricing_hint")
+                    .replace("{models}", &ctx.state.unpriced_models.join(", "))
+                    .replace(
+                        "{path}",
+                        &crate::core::config::storage::Storage::model_pricing_path()
+                            .display()
+                            .to_string(),
+                    ),
+            );
+        }
     }
     push_msg(&mut ctx, lines.join("\n"));
     Ok(())
