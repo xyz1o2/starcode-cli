@@ -22,22 +22,34 @@ pub async fn insights(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Comman
     let user_msgs = s
         .chat_history
         .iter()
-        .filter(|e| matches!(e.entry_type, crate::types::ChatEntryType::User))
+        .filter(|e| {
+            matches!(e.entry_type, crate::types::ChatEntryType::User)
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
     let assistant_msgs = s
         .chat_history
         .iter()
-        .filter(|e| matches!(e.entry_type, crate::types::ChatEntryType::Assistant) && !e.is_welcome)
+        .filter(|e| {
+            matches!(e.entry_type, crate::types::ChatEntryType::Assistant)
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
     let tool_entries = s
         .chat_history
         .iter()
-        .filter(|e| e.tool_call.is_some())
+        .filter(|e| {
+            e.tool_call.is_some()
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
     let thinking_blocks = s
         .chat_history
         .iter()
-        .filter(|e| e.reasoning_content.is_some())
+        .filter(|e| {
+            e.reasoning_content.is_some()
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
 
     let mut tool_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -129,6 +141,8 @@ pub async fn heapdump(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Comman
 
     let s = &ctx.state;
     out.push_str("\n## In-memory UI state\n");
+    // 这里报告的是进程内存里真实持有的条目总数（含命令卡片等界面条目），
+    // 用于估算堆占用；会话消息数口径请用 `conversation_entry_count`。
     out.push_str(&format!(
         "- chat entries: `{}`\n- render cache entries: `{}`\n- paste segments: `{}`\n\
          - command history: `{}`\n- active agent tasks: `{}`\n- kill ring: `{}`\n",
@@ -677,7 +691,7 @@ pub async fn torch(mut ctx: CommandContext<'_>, _args: &[String]) -> CommandResu
         format!(
             "{} user turn(s) · {} history entr(ies) · {} token(s) · ${:.4}",
             turns,
-            ctx.state.chat_history.len(),
+            crate::ui::components::command_feedback::conversation_entry_count(ctx.state),
             tokens,
             ctx.state.total_cost
         ),
@@ -813,11 +827,14 @@ pub(crate) fn perf_report_runtime(ctx: &CommandContext<'_>) -> String {
     let tool_entries = st
         .chat_history
         .iter()
-        .filter(|e| e.tool_call.is_some())
+        .filter(|e| {
+            e.tool_call.is_some()
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
     out.push_str(&format!(
         "- history: {} entr(ies), {} with a tool call\n",
-        st.chat_history.len(),
+        crate::ui::components::command_feedback::conversation_entry_count(st),
         tool_entries
     ));
     out.push_str(&format!(
@@ -1958,6 +1975,62 @@ mod tests {
         format_schedule_when, parse_schedule_delay, split_schedule_args,
         DEFAULT_SCHEDULE_DELAY_SECS,
     };
+
+    fn command_card_entry() -> ChatEntry {
+        ChatEntry::assistant("### /help")
+            .with_streaming(false)
+            .with_status(crate::types::EntryStatus::Success)
+            .with_group_id("command-card:1:result:help")
+    }
+
+    #[tokio::test]
+    async fn insights_excludes_command_cards_from_message_counts() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::assistant("welcome").with_welcome(),
+            ChatEntry::user("question"),
+            command_card_entry(),
+            ChatEntry::assistant("answer").with_streaming(false),
+            command_card_entry(),
+        ];
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::channel(1);
+        insights(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let output = &state.chat_history.last().expect("insights output").content;
+        assert!(
+            output.contains("messages: **1** from you, **1** from the model"),
+            "命令卡片不得计入消息数：{output}"
+        );
+    }
+
+    #[test]
+    fn perf_report_counts_conversation_entries_without_cards() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            ChatEntry::assistant("welcome").with_welcome(),
+            ChatEntry::user("question"),
+            command_card_entry(),
+            ChatEntry::assistant("answer").with_streaming(false),
+        ];
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::channel(1);
+        let ctx = CommandContext {
+            state: &mut state,
+            agent_tx: &agent_tx,
+        };
+        let report = perf_report_runtime(&ctx);
+        assert!(
+            report.contains("- history: 3 entr(ies), 0 with a tool call"),
+            "历史条目数应排除命令卡片：{report}"
+        );
+    }
 
     #[test]
     fn check_report_preserves_counts_escaping_and_failure_notice() {

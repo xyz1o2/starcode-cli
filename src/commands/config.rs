@@ -58,6 +58,15 @@ pub async fn config(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
     }
 }
 
+/// 语言热切换后让 worker 重建插件工具：`PluginDeclarativeTool::new` 在构造时
+/// 就把当前语言的默认描述写进了 schema，只 reload 词典不会刷新已注册工具。
+async fn notify_plugin_tools_refresh(ctx: &CommandContext<'_>) {
+    let _ = ctx
+        .agent_tx
+        .send(crate::runtime::messages::AgentRequest::PluginToolsRefresh)
+        .await;
+}
+
 fn reply(ctx: CommandContext<'_>, message: String) -> CommandResult {
     ctx.state
         .chat_history
@@ -314,6 +323,7 @@ pub(crate) async fn set_from_args(ctx: CommandContext<'_>, args: Vec<String>) ->
         ctx.state
             .textarea
             .set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
+        notify_plugin_tools_refresh(&ctx).await;
     }
 
     // A model assignment is a request to the worker, not just a file edit: the
@@ -462,6 +472,7 @@ pub(crate) async fn reset_preferences(ctx: CommandContext<'_>) -> CommandResult 
     ctx.state
         .textarea
         .set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
+    notify_plugin_tools_refresh(&ctx).await;
 
     reply(
         ctx,
@@ -680,6 +691,7 @@ pub async fn settings(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
                 ctx.state
                     .textarea
                     .set_placeholder_text(crate::ui::utils::text::input_placeholder_text());
+                notify_plugin_tools_refresh(&ctx).await;
 
                 let template = i18n::t1("cmd.settings.lang.set");
                 let content = template
@@ -895,6 +907,7 @@ pub async fn theme(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::config::settings_manager::set_test_user_settings_path;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
@@ -1159,5 +1172,108 @@ mod tests {
             "import must never overwrite credentials"
         );
         assert_eq!(destination.base_url.as_deref(), Some("https://local.test"));
+    }
+
+    /// 语言热切换测试要写用户设置并 reload 进程级 i18n：全部落临时目录，
+    /// 并在 drop 时复位 i18n，避免影响后续串行用例。
+    struct LanguageSwitchFixture {
+        _project: crate::ui::test_support::TestProject,
+        _settings_dir: tempfile::TempDir,
+    }
+
+    impl LanguageSwitchFixture {
+        fn new() -> Self {
+            let project = crate::ui::test_support::TestProject::new();
+            let settings_dir = tempfile::tempdir().expect("temp settings dir");
+            set_test_user_settings_path(Some(settings_dir.path().join("user-settings.json")));
+            crate::core::i18n::reset_for_tests();
+            Self {
+                _project: project,
+                _settings_dir: settings_dir,
+            }
+        }
+    }
+
+    impl Drop for LanguageSwitchFixture {
+        fn drop(&mut self) {
+            set_test_user_settings_path(None);
+            crate::core::i18n::reset_for_tests();
+        }
+    }
+
+    async fn assert_language_switch_requests_plugin_refresh(args: Vec<String>) {
+        let _fixture = LanguageSwitchFixture::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(8);
+
+        settings(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            args,
+        )
+        .await
+        .expect("language switch");
+
+        assert!(
+            matches!(
+                agent_rx.try_recv(),
+                Ok(crate::runtime::messages::AgentRequest::PluginToolsRefresh)
+            ),
+            "语言切换后必须通知 worker 刷新插件工具描述"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_lang_assignment_requests_plugin_tools_refresh() {
+        let _fixture = LanguageSwitchFixture::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(8);
+
+        set_from_args(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            args(&["lang=en"]),
+        )
+        .await
+        .expect("config lang assignment");
+
+        assert!(
+            matches!(
+                agent_rx.try_recv(),
+                Ok(crate::runtime::messages::AgentRequest::PluginToolsRefresh)
+            ),
+            "/config lang=... 必须发出 PluginToolsRefresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_lang_requests_plugin_tools_refresh() {
+        assert_language_switch_requests_plugin_refresh(args(&["lang", "zh-CN"])).await;
+    }
+
+    #[tokio::test]
+    async fn reset_preferences_requests_plugin_tools_refresh() {
+        let _fixture = LanguageSwitchFixture::new();
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(8);
+
+        reset_preferences(CommandContext {
+            state: &mut state,
+            agent_tx: &agent_tx,
+        })
+        .await
+        .expect("reset preferences");
+
+        assert!(
+            matches!(
+                agent_rx.try_recv(),
+                Ok(crate::runtime::messages::AgentRequest::PluginToolsRefresh)
+            ),
+            "/config reset 必须发出 PluginToolsRefresh"
+        );
     }
 }

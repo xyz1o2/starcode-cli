@@ -94,7 +94,7 @@ async fn handle_commit_and_push(
         eprintln!(
             "Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
         );
-        std::process::exit(1);
+        crate::utils::logging::flush_and_exit(1);
     };
     let api_key = if api_key.trim().is_empty() {
         if let Some(provider_id) = effective_provider_id.as_deref() {
@@ -144,7 +144,7 @@ async fn handle_commit_and_push(
             eprintln!(
                 "Error: Base URL required. Set STAR_BASE_URL environment variable, use --base-url flag, or set \"baseUrl\" field in ~/.star/user-settings.json"
             );
-            std::process::exit(1);
+            crate::utils::logging::flush_and_exit(1);
         }
     };
 
@@ -298,7 +298,7 @@ async fn handle_commit_and_push(
 
     if !has_changes {
         println!("No changes to commit. Working directory is clean.");
-        std::process::exit(1);
+        crate::utils::logging::flush_and_exit(1);
     }
 
     println!("git status: Changes detected");
@@ -350,7 +350,7 @@ async fn handle_commit_and_push(
 
     if commit_message.is_empty() {
         println!("Failed to generate commit message");
-        std::process::exit(1);
+        crate::utils::logging::flush_and_exit(1);
     }
 
     // Clean the commit message
@@ -381,7 +381,7 @@ async fn handle_commit_and_push(
 
     if !commit_success {
         println!("git commit: Failed to create commit");
-        std::process::exit(1);
+        crate::utils::logging::flush_and_exit(1);
     }
 
     // Try to push
@@ -404,7 +404,7 @@ async fn handle_commit_and_push(
 
     if !push_success {
         println!("git push: Push failed");
-        std::process::exit(1);
+        crate::utils::logging::flush_and_exit(1);
     }
 
     Ok(())

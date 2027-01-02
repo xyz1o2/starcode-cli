@@ -143,13 +143,16 @@ pub async fn extra_usage(mut ctx: CommandContext<'_>, _args: &[String]) -> Comma
         .state
         .chat_history
         .iter()
-        .filter(|e| e.tool_call.is_some())
+        .filter(|e| {
+            e.tool_call.is_some()
+                && crate::ui::components::command_feedback::is_session_history_entry(e)
+        })
         .count();
     let mut out = format!(
         "## Usage this session\n\n- model: `{}`\n- provider: `{}`\n- messages: {}\n- tool calls: {}\n\n",
         model,
         provider,
-        ctx.state.chat_history.len(),
+        crate::ui::components::command_feedback::conversation_entry_count(ctx.state),
         tool_calls
     );
 
@@ -578,6 +581,34 @@ pub async fn chrome(mut ctx: CommandContext<'_>, args: &[String]) -> CommandResu
 #[cfg(test)]
 mod tests {
     use super::redact_endpoint;
+
+    #[tokio::test]
+    async fn extra_usage_excludes_command_cards_from_message_counts() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        state.chat_history = vec![
+            crate::types::ChatEntry::user("question"),
+            crate::types::ChatEntry::assistant("### /help")
+                .with_streaming(false)
+                .with_group_id("command-card:1:result:help"),
+            crate::types::ChatEntry::assistant("answer").with_streaming(false),
+        ];
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::channel(1);
+        super::extra_usage(
+            crate::commands::execution::CommandContext {
+                state: &mut state,
+                agent_tx: &agent_tx,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let output = &state.chat_history.last().expect("usage output").content;
+        assert!(
+            output.contains("- messages: 2"),
+            "命令卡片不得计入消息数：{output}"
+        );
+    }
 
     #[test]
     fn endpoint_display_hides_credentials_and_url_details() {

@@ -582,32 +582,6 @@ pub fn stream_split_threshold_chars() -> usize {
         .unwrap_or(8000)
 }
 
-/// 在 `max_chars` 个字符以内找最后一个安全切分点（字节偏移）。
-///
-/// 优先切在最后一个换行之后；没有换行时退化为「前 `max_chars` 个字符的字节长度」。
-/// 返回值永远是字符边界，不会把多字节字符切成两半（旧实现用 `s[..=idx]` 按字节
-/// 取前缀，遇到中文且没有换行时会切到字符中间 panic）。
-pub fn find_last_split_point(s: &str, max_chars: usize) -> usize {
-    let mut last_boundary = 0usize;
-    let mut last_char_end = 0usize;
-    let mut count = 0usize;
-    for (i, ch) in s.char_indices() {
-        if count >= max_chars {
-            break;
-        }
-        count += 1;
-        last_char_end = i + ch.len_utf8();
-        if ch == '\n' {
-            last_boundary = last_char_end;
-        }
-    }
-    if last_boundary == 0 {
-        last_char_end
-    } else {
-        last_boundary
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,28 +694,5 @@ mod tests {
         assert!(!out.contains("system-reminder"));
         assert!(out.contains("before"));
         assert!(out.contains("after"));
-    }
-
-    /// 回归：旧实现用 `s[..=idx]` 按字节取前缀，中文且没有换行时切到字符中间 panic。
-    #[test]
-    fn find_last_split_point_returns_char_boundaries() {
-        // 纯中文、无换行：任何 max_chars 都不能 panic，且切点落在字符边界
-        for max_chars in 0..=8 {
-            let idx = find_last_split_point("中文测试文本", max_chars);
-            assert!(
-                "中文测试文本".is_char_boundary(idx),
-                "max_chars={max_chars}: idx={idx}"
-            );
-        }
-        assert_eq!(find_last_split_point("中文测试文本", 0), 0);
-        assert_eq!(find_last_split_point("中文测试文本", 1), "中".len());
-        assert_eq!(find_last_split_point("中文测试文本", 2), "中文".len());
-
-        // 有换行时切在最后一个换行之后
-        assert_eq!(find_last_split_point("ab\n中文\ncd", 8), "ab\n中文\n".len());
-        // max_chars 只数到 4 个字符（"ab\n中"），最后一个换行在 3 个字符处
-        assert_eq!(find_last_split_point("ab\n中文\ncd", 4), "ab\n".len());
-        // 空串
-        assert_eq!(find_last_split_point("", 10), 0);
     }
 }

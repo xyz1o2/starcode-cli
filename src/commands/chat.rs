@@ -65,9 +65,12 @@ async fn share(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
 async fn save(ctx: CommandContext<'_>, args: &[String]) -> CommandResult {
     let history = crate::ui::components::command_feedback::session_history(&ctx.state.chat_history);
     if history.is_empty() {
-        ctx.state.chat_history.push(
-            ChatEntry::assistant(crate::core::i18n::t1("cmd.chat.save.empty"))
-                .with_streaming(false),
+        // 「暂无可保存内容」是界面反馈，不是会话正文：走命令卡片，
+        // 否则它会被后续保存/导出/恢复计入会话，并进入模型上下文。
+        crate::ui::components::command_feedback::append_command_notice(
+            ctx.state,
+            "chat",
+            &crate::core::i18n::t1("cmd.chat.save.empty"),
         );
         return Ok(());
     }
@@ -450,9 +453,22 @@ mod tests {
         .unwrap();
 
         assert!(agent_rx.try_recv().is_err(), "nothing to save yet");
-        assert_eq!(
-            state.chat_history.last().unwrap().content,
-            crate::core::i18n::t1("cmd.chat.save.empty")
+        let last = state.chat_history.last().expect("empty-session notice");
+        assert!(
+            crate::ui::components::command_feedback::is_command_card(last),
+            "空会话提示必须是命令卡片"
+        );
+        assert!(
+            !crate::ui::components::command_feedback::is_session_history_entry(last),
+            "空会话提示不得进入会话历史"
+        );
+        assert!(last
+            .content
+            .contains(&crate::core::i18n::t1("cmd.chat.save.empty")));
+        assert!(
+            crate::ui::components::command_feedback::session_history(&state.chat_history)
+                .is_empty(),
+            "提示卡片不得让会话重新变成可保存内容"
         );
         assert!(state.current_status_line.is_none());
     }
