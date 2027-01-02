@@ -64,7 +64,7 @@ fn render_page(f: &mut ratatui::Frame<'_>, state: &mut ChatState, viewport: Rect
         .min(viewport.height.saturating_sub(4 + confirmation_h).max(3));
     let status_lines =
         crate::ui::components::status_line::build_status_lines(state, viewport.width);
-    let footer_h = confirmation_h + input_height + status_lines.len() as u16;
+    let footer_h = (confirmation_h + input_height + status_lines.len() as u16).min(viewport.height);
 
     // 主会话内固定预留进度高度；子代理详情不占用主会话进度的空行。
     let viewing_main = state.viewing_agent_task_id.is_none();

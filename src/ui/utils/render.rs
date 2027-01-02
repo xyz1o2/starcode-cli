@@ -949,8 +949,12 @@ pub fn build_tool_body_block(
                 spans.push(Span::styled(trimmed[2..].to_string(), tool_style));
             }
             // Check for JSON key-value patterns: "key": value
+            //
+            // `colon_pos > 1` 是必需的：行本身以 `": ` 开头时 `find` 返回 0，
+            // `&trimmed[1..0]` 会直接切片越界（模型输出 `"": foo` 即可触发）。
+            // key 为空或找不到 `": ` 时按普通行输出，不做切片。
             else if trimmed.starts_with('"') {
-                if let Some(colon_pos) = trimmed.find("\": ") {
+                if let Some(colon_pos) = trimmed.find("\": ").filter(|pos| *pos > 1) {
                     let key = &trimmed[1..colon_pos];
                     let val = &trimmed[colon_pos + 3..].trim_end_matches(',');
                     spans.push(Span::styled(
@@ -2255,6 +2259,48 @@ mod tests {
         for line in &lines {
             assert!(line_spans_display_width(&line.spans) <= 20);
         }
+    }
+
+    /// 回归：工具输出行本身以 `": ` 开头时 `find("\": ")` 返回 0，
+    /// 旧代码 `&trimmed[1..0]` 直接切片越界（展开工具输出即可被模型输出触发）。
+    #[test]
+    fn tool_body_line_starting_with_quote_colon_does_not_panic() {
+        // 展开态与折叠态都不能 panic
+        let expanded = build_tool_body_block("\": foo", 80, true);
+        assert!(!expanded.is_empty());
+        let collapsed = build_tool_body_block("\": foo", 80, false);
+        assert!(!collapsed.is_empty());
+
+        // 混合在普通输出里（模型 / 命令输出里夹着这样一行）
+        let mixed = build_tool_body_block("ok\n\": foo\n\": bar", 80, true);
+        let text: String = mixed
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert!(text.contains("\": foo"));
+        assert!(text.contains("\": bar"));
+
+        // 空 key 的 JSON 行（`"": foo`）走普通行分支，不切片
+        let empty_key = build_tool_body_block("\"\": foo", 80, true);
+        let empty_text: String = empty_key
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|s| s.content.as_ref()))
+            .collect();
+        assert_eq!(empty_text, "\"\": foo");
+    }
+
+    /// 正常 JSON key-value 行仍按 key / `: ` / value 三段分色。
+    #[test]
+    fn tool_body_json_key_value_line_still_highlights() {
+        let theme = ThemeManager::current_theme();
+        let lines = build_tool_body_block("\"key\": \"value\"", 80, true);
+        assert_eq!(lines.len(), 1);
+        let spans = &lines[0].spans;
+        assert_eq!(spans.len(), 3, "spans: {spans:?}");
+        assert_eq!(spans[0].content, "\"key\"");
+        assert_eq!(spans[0].style.fg, Some(theme.keyword));
+        assert_eq!(spans[1].content, ": ");
+        assert_eq!(spans[2].content, "\"value\"");
     }
 
     #[test]

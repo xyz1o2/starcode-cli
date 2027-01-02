@@ -245,7 +245,8 @@ pub struct ChatSearchState {
     pub matches: Vec<usize>,
     /// 当前命中的下标（指向 `matches`）
     pub selected: usize,
-    /// 输入光标在 query 里的位置
+    /// 输入光标在 query 里的位置：**字节偏移**，始终落在字符边界上
+    /// （不是字符个数）。所有切片/插入前都应先夹到合法边界。
     pub cursor: usize,
     /// 面板出现前的滚动位置，关闭时还原
     pub restore_scroll: usize,

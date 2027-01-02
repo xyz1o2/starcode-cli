@@ -263,14 +263,23 @@ fn truncate_local_command_output(output: &str) -> String {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(8000);
+    truncate_local_command_output_with_limit(output, max_chars)
+}
+
+/// 带显式上限的截断实现（便于单测覆盖极小上限，不依赖环境变量）。
+fn truncate_local_command_output_with_limit(output: &str, max_chars: usize) -> String {
+    // 下界保护：上限小于 3 时头尾分配没有意义，统一按 3 处理。
+    let max_chars = max_chars.max(3);
 
     let chars: Vec<char> = output.chars().collect();
     if chars.len() <= max_chars {
         return output.to_string();
     }
 
-    let head_len = max_chars * 2 / 3;
-    let tail_len = max_chars - head_len;
+    // 头部取上限的 2/3，尾部拿剩下的；两处都再夹一次 `chars.len()`，
+    // 保证无论上限怎么配都不会越界切片。
+    let head_len = (max_chars * 2 / 3).min(chars.len());
+    let tail_len = (max_chars - head_len).min(chars.len());
     let head: String = chars[..head_len].iter().collect();
     let tail: String = chars[chars.len() - tail_len..].iter().collect();
     format!(
@@ -2060,6 +2069,23 @@ mod local_command_tests {
         assert!(out.contains("chars omitted"));
         // 按字符切而不是按字节切：切点不会落在汉字中间产生替换字符
         assert!(!out.contains('\u{FFFD}'));
+    }
+
+    /// 极小上限也不能越界：旧实现里 `head_len` / `tail_len` 没有夹到 `chars.len()`。
+    #[test]
+    fn tiny_limit_never_slices_out_of_bounds() {
+        let text = "编译错误";
+        for limit in 0..=12 {
+            let out = super::truncate_local_command_output_with_limit(text, limit);
+            assert!(!out.contains('\u{FFFD}'), "limit={limit}: {out}");
+            if limit >= 3 && text.chars().count() > limit {
+                assert!(out.contains("chars omitted"), "limit={limit}: {out}");
+            }
+        }
+        assert_eq!(
+            super::truncate_local_command_output_with_limit("abcdef", 3),
+            "ab\n\n... [3 chars omitted] ...\n\nf"
+        );
     }
 }
 

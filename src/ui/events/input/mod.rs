@@ -4161,6 +4161,28 @@ mod tests {
         );
     }
 
+    /// 回归：Ctrl+F 打开搜索后输入「中」再敲任意字符，旧实现在事件路径上直接 panic
+    /// （事件循环对 `handle_key_event` 没有 catch_unwind）。走真实分发入口验证。
+    #[tokio::test]
+    async fn ctrl_f_cjk_query_typing_does_not_panic_through_event_dispatch() {
+        let mut state = ChatState::test_fixture();
+        let (tx, _rx) = mpsc::channel(16);
+
+        for key in [
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('中'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        ] {
+            handle_key_event(&mut state, key, &tx, None).await.unwrap();
+        }
+        assert!(state.chat_search.active, "面板应仍然打开");
+        assert_eq!(state.chat_search.query, "");
+        assert_eq!(state.chat_search.cursor, 0);
+        assert!(!state.should_exit, "事件循环不能被异常打断");
+    }
+
     /// 对话内搜索：命中行号必须与 `render_chat_lines` 的输出一致。
     ///
     /// 这一致性是全部功能的前提 —— 跳到"第 N 行"而高亮画在第 M 行，用户就再也
