@@ -1,4 +1,5 @@
 pub mod agent_runtime;
+pub mod api_key_preview;
 pub mod background;
 pub mod checkpoints;
 pub mod confirmation_bridge;

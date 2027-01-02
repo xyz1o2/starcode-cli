@@ -394,15 +394,9 @@ pub async fn handle_streaming_request(
             is_openai_compatible,
             model,
         }) => {
-            let key_preview = api_key.as_ref().map(|k| {
-                if k.len() > 8 {
-                    format!("{}...{}", &k[..4], &k[k.len() - 4..])
-                } else if k == "API_KEY_NOT_SET" {
-                    "API_KEY_NOT_SET".to_string()
-                } else {
-                    "***".to_string()
-                }
-            });
+            let key_preview = api_key
+                .as_ref()
+                .map(|k| crate::runtime::api_key_preview::mask_api_key(k));
             append_debug_log_line(&format!(
                 "[Worker/Streaming] Deferred UpdateProviderConfig: api_key={:?}, model={:?}",
                 key_preview, model
