@@ -518,15 +518,9 @@ fn handle_update_provider_config(
     is_openai_compatible: Option<bool>,
     model: Option<String>,
 ) {
-    let key_preview = api_key.as_ref().map(|k| {
-        if k.len() > 8 {
-            format!("{}...{}", &k[..4], &k[k.len() - 4..])
-        } else if k == "API_KEY_NOT_SET" {
-            "API_KEY_NOT_SET".to_string()
-        } else {
-            "***".to_string()
-        }
-    });
+    let key_preview = api_key
+        .as_ref()
+        .map(|k| crate::runtime::api_key_preview::mask_api_key(k));
     append_debug_log_line(&format!(
                 "[Worker] UpdateProviderConfig: provider={:?}, api_key={:?}, base_url={:?}, openai_compatible={:?}, model={:?}",
                 provider_id, key_preview, base_url, is_openai_compatible, model
