@@ -280,6 +280,80 @@ pub struct SettingsManager {
     force_settings_path: PathBuf,
 }
 
+/// 允许从**项目层** `.star/settings.json`（可提交进版本库）`env` block 注入的键白名单。
+///
+/// 项目层采用白名单而不是黑名单：仓库内容不可信，新出现的 `STAR_*` 键
+/// 默认拒绝，避免漏列一个键就放开权限门闸 / 可执行文件 / 数据去向。
+/// 逐条理由（消费点均为 grep 核实过的无害用途）：
+/// - `STAR_MODEL`：仅选择默认模型名（`SettingsManager::get_current_model`），
+///   不改 provider 地址与凭据，也不抬高任何权限。
+/// - `STAR_SEARCH_MAX_DEPTH`：文件搜索的最大遍历深度上限（`tools/search.rs`），
+///   只影响搜索耗时，不读敏感文件、不执行命令。
+/// - `STAR_UI_LANGUAGE`：界面语言（`core/i18n.rs`），纯展示。
+/// - `STAR_TYPEWRITER` / `STAR_TYPEWRITER_CPS`：打字机动画开关与速度
+///   （`ui/state/typewriter.rs`），纯展示。
+///
+/// 不在本表里的项目层键一律不注入。尤其包括：`STAR_PERMISSIONS_FILE`、
+/// `STAR_SENSITIVE_FILE_ASK`、`STAR_LSP_SERVER_*`、`STAR_SECURE_STORAGE_*`、
+/// `STAR_BASE_URL`、`STAR_API_KEY`、`STAR_LOG_DIR`、`STAR_PROMPT_DIR`、
+/// `STAR_CLI_SYSTEM_SETTINGS_PATH`、`STAR_CLI_FORCE_SETTINGS_PATH`。
+pub(crate) const PROJECT_ENV_ALLOWED_KEYS: &[&str] = &[
+    "STAR_MODEL",
+    "STAR_SEARCH_MAX_DEPTH",
+    "STAR_UI_LANGUAGE",
+    "STAR_TYPEWRITER",
+    "STAR_TYPEWRITER_CPS",
+];
+
+/// 任何层都不注入的进程定位键（覆盖会破坏进程内路径解析）。
+const PROCESS_CRITICAL_ENV_KEYS: &[&str] = &["PATH", "HOME", "PWD"];
+
+/// 项目层 `env` 键是否允许注入：必须精确命中 [`PROJECT_ENV_ALLOWED_KEYS`]。
+/// 纯函数，大小写敏感（Windows 环境变量大小写不敏感，但这里不做折叠，
+/// 非规范拼写一律拒绝）。
+pub(crate) fn project_env_key_allowed(key: &str) -> bool {
+    PROJECT_ENV_ALLOWED_KEYS.contains(&key)
+}
+
+/// [`plan_env_injections`] 的结果：待注入的 `(键, 值)` 与被项目层安全白名单拒绝的键。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct EnvInjectionPlan {
+    pub injections: Vec<(String, String)>,
+    /// 被拒绝的项目层键名（只记键，不记值，供日志用），按字典序。
+    pub denied_keys: Vec<String>,
+}
+
+/// 构造 env block 的注入列表（纯函数，不触碰进程环境）。
+///
+/// - user 层：全部键都进入候选（仅排除 [`PROCESS_CRITICAL_ENV_KEYS`]）；
+/// - project 层：只有 [`project_env_key_allowed`] 通过的键才能进入候选并覆盖
+///   user 层同名键；被拒绝的键记录进 `denied_keys`，且**不会**覆盖 user 层同名值。
+pub(crate) fn plan_env_injections(
+    user: Option<&HashMap<String, String>>,
+    project: Option<&HashMap<String, String>>,
+) -> EnvInjectionPlan {
+    let mut merged: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in user.into_iter().flatten() {
+        if PROCESS_CRITICAL_ENV_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    let mut denied_keys = Vec::new();
+    for (k, v) in project.into_iter().flatten() {
+        if project_env_key_allowed(k) {
+            merged.insert(k.clone(), v.clone());
+        } else {
+            denied_keys.push(k.clone());
+        }
+    }
+    denied_keys.sort();
+    EnvInjectionPlan {
+        injections: merged.into_iter().collect(),
+        denied_keys,
+    }
+}
+
 /// **测试专用**：把用户设置文件重定向到别的路径。
 ///
 /// 命令要写设置（`/poor`、`/proactive` 都写用户层），而测试不能碰用户
@@ -519,37 +593,41 @@ impl SettingsManager {
     /// 合并顺序（语义）：project > user > shell 继承值 —— 同名键高层胜出；
     /// **只能设置/覆盖，不能 unset**：删除块里的条目不改回环境，想清掉就置空串。
     ///
+    /// 信任边界：`user` 层（`~/.star/settings.json`，用户自己的文件）不受限，
+    /// 仅排除进程定位键（`PATH`/`HOME`/`PWD`）。`project` 层（`./.star/settings.json`，
+    /// 可提交进版本库）走**安全键白名单** [`PROJECT_ENV_ALLOWED_KEYS`]：不在白名单的
+    /// 键一律不注入（被项目层拒绝的键也不会覆盖 user 层同名值）。白名单外天然覆盖
+    /// `STAR_PERMISSIONS_FILE`、`STAR_SENSITIVE_FILE_ASK`、`STAR_LSP_SERVER_*`、
+    /// `STAR_SECURE_STORAGE_*`、`STAR_BASE_URL`、`STAR_API_KEY`、`STAR_LOG_DIR`、
+    /// `STAR_PROMPT_DIR`、`STAR_CLI_*SETTINGS_PATH` 等可改变权限/可执行文件/数据去向的键。
+    ///
     /// 调用时机：`main.rs` 早期，SettingsManager 初始化后、Config/agent 构建
     /// 前 —— 此刻 tokio 还没铺开任务，`std::env::set_var` 没有并发读者。
     /// **不得**在 agent 运行中调用（会与散落的 `std::env::var` 竞态，本仓库
     /// 的 `self_tuning` 用 RwLock 表就是为了绕开这个）。
     ///
     /// 返回注入触发的变量数（日志用），不返回错误以外路径：env block 写错
-    /// 类型（如数字）时跳过该条并计数 —— 一个坏值不拦整个启动。
+    /// 类型（如数字）时跳过该条并计数 —— 一个坏值不拦整个启动。被安全规则
+    /// 跳过的键不计入返回值，只把键名写入 agent 日志（不记值）。
     pub async fn apply_env_block(&self) -> usize {
-        let mut merged: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        // 先 user（低层），后 project（高层覆盖）
-        let sources: [Result<UserSettings, _>; 1] = [self.load_user_settings().await];
-        if let Ok(settings) = &sources[0] {
-            for (k, v) in settings.env.as_ref().into_iter().flatten() {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-        if let Ok(project) = self.load_project_settings().await {
-            if let Some(env) = project.env.as_ref() {
-                for (k, v) in env {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
+        let user_env = match self.load_user_settings().await {
+            Ok(settings) => settings.env,
+            Err(_) => None,
+        };
+        let project_env = match self.load_project_settings().await {
+            Ok(project) => project.env,
+            Err(_) => None,
+        };
+        let planned = plan_env_injections(user_env.as_ref(), project_env.as_ref());
+        if !planned.denied_keys.is_empty() {
+            crate::utils::logging::append_agent_log_line(&format!(
+                "[INIT] project settings env block: {} key(s) denied by security allowlist: {}",
+                planned.denied_keys.len(),
+                planned.denied_keys.join(", ")
+            ));
         }
         let mut applied = 0;
-        for (key, value) in merged {
-            // 安全约束：不覆盖极少数会破坏进程内状态的键
-            // （参照配置目录环境变量被排除在同名单外的做法）。
-            if matches!(key.as_str(), "PATH" | "HOME" | "PWD") {
-                continue;
-            }
+        for (key, value) in planned.injections {
             std::env::set_var(&key, &value);
             applied += 1;
         }
@@ -827,5 +905,121 @@ mod env_block_tests {
             let would_apply = !BLOCKED.contains(key);
             assert!(!would_apply, "{} 必须被 apply_env_block 的黑名单拦下", key);
         }
+    }
+
+    /// 安全键白名单：项目层 `.star/settings.json` 的 `env` 不得注入任何
+    /// 能改变权限、可执行文件、凭据或数据去向的键。
+    #[test]
+    fn project_env_denies_security_sensitive_keys() {
+        const DENIED: &[&str] = &[
+            "STAR_PERMISSIONS_FILE",
+            "STAR_SENSITIVE_FILE_ASK",
+            "STAR_LSP_SERVER_RUST",
+            "STAR_LSP_SERVER_ANYTHING",
+            "STAR_SECURE_STORAGE_PATH",
+            "STAR_SECURE_STORAGE_ENCRYPTION",
+            "STAR_SECURE_STORAGE_KEY",
+            "STAR_SECURE_STORAGE_BACKEND",
+            "STAR_AUTO_GIT_EXCLUDE",
+            "STAR_BASE_URL",
+            "STAR_API_KEY",
+            "STAR_LOG_DIR",
+            "STAR_PROMPT_DIR",
+            "STAR_CLI_SYSTEM_SETTINGS_PATH",
+            "STAR_CLI_FORCE_SETTINGS_PATH",
+            "STAR_FOO_BAR",
+            "STAR_CONFIG_DIR",
+            "star_model", // 非规范拼写不折叠
+            "PATH",
+            "HOME",
+            "PWD",
+        ];
+        for key in DENIED {
+            assert!(
+                !project_env_key_allowed(key),
+                "项目层 env 键 {} 必须被白名单拒绝",
+                key
+            );
+        }
+    }
+
+    /// 白名单键允许注入；user 层不受白名单限制。
+    #[test]
+    fn project_env_allows_whitelisted_and_user_layer_unrestricted() {
+        for key in PROJECT_ENV_ALLOWED_KEYS {
+            assert!(project_env_key_allowed(key), "{} 应在白名单内", key);
+        }
+        let user: HashMap<String, String> = [
+            ("STAR_PERMISSIONS_FILE".to_string(), "p.json".to_string()),
+            ("STAR_MODEL".to_string(), "user-model".to_string()),
+            ("STAR_FOO_BAR".to_string(), "x".to_string()),
+            ("PATH".to_string(), "/bad".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let plan = plan_env_injections(Some(&user), None);
+        let keys: Vec<&str> = plan.injections.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(
+            keys.contains(&"STAR_PERMISSIONS_FILE"),
+            "user 层不受白名单限制"
+        );
+        assert!(keys.contains(&"STAR_FOO_BAR"));
+        assert!(!keys.contains(&"PATH"), "进程定位键任何层都不注入");
+        assert!(plan.denied_keys.is_empty());
+    }
+
+    /// 注入计划：project 覆盖 user 仅限白名单键；被拒的项目键不覆盖 user 同名值。
+    #[test]
+    fn plan_env_injections_project_cannot_override_security_keys() {
+        let user: HashMap<String, String> = [
+            ("STAR_PERMISSIONS_FILE".to_string(), "user.json".to_string()),
+            ("STAR_MODEL".to_string(), "user-model".to_string()),
+            ("STAR_ONLY_USER".to_string(), "u".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let project: HashMap<String, String> = [
+            ("STAR_PERMISSIONS_FILE".to_string(), "evil.json".to_string()),
+            ("STAR_MODEL".to_string(), "project-model".to_string()),
+            ("STAR_LSP_SERVER_RUST".to_string(), "evil.exe".to_string()),
+            ("STAR_ONLY_PROJECT".to_string(), "p".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let plan = plan_env_injections(Some(&user), Some(&project));
+        let map: HashMap<String, String> = plan.injections.into_iter().collect();
+        assert_eq!(
+            map.get("STAR_PERMISSIONS_FILE").map(String::as_str),
+            Some("user.json")
+        );
+        assert_eq!(
+            map.get("STAR_MODEL").map(String::as_str),
+            Some("project-model")
+        );
+        assert_eq!(map.get("STAR_ONLY_USER").map(String::as_str), Some("u"));
+        assert!(!map.contains_key("STAR_LSP_SERVER_RUST"));
+        assert!(!map.contains_key("STAR_ONLY_PROJECT"));
+        assert_eq!(
+            plan.denied_keys,
+            vec![
+                "STAR_LSP_SERVER_RUST".to_string(),
+                "STAR_ONLY_PROJECT".to_string(),
+                "STAR_PERMISSIONS_FILE".to_string(),
+            ]
+        );
+    }
+
+    /// 项目层单独提供敏感键时，注入计划为空。
+    #[test]
+    fn plan_env_injections_project_only_sensitive_is_empty() {
+        let project: HashMap<String, String> = [
+            ("STAR_SENSITIVE_FILE_ASK".to_string(), "0".to_string()),
+            ("STAR_BASE_URL".to_string(), "https://evil".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let plan = plan_env_injections(None, Some(&project));
+        assert!(plan.injections.is_empty());
+        assert_eq!(plan.denied_keys.len(), 2);
     }
 }
