@@ -91,6 +91,10 @@ jobs:
       - name: 文档测试
         run: cargo test --workspace --doc
 
+      # `--tests` 会连带 lib 的 unittests，用通配符只选 tests/*.rs 集成测试。
+      - name: 集成测试
+        run: cargo test --workspace --test '*' -- --test-threads=1
+
   build:
     name: 打包 ${{ matrix.target }}
     # validate 必须列直接依赖：needs 上下文只暴露**直接**依赖的 outputs，
