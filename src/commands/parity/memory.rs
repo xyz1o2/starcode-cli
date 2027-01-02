@@ -459,3 +459,66 @@ pub async fn vault(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandRes
 // ═══════════════════════════════════════════════════════════════════════════
 // 技能：搜索 / 学习 / 市场
 // ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(test)]
+mod tests {
+    use super::add_local_memory;
+    use crate::core::memory::classification::ClassifiedMemoryManager;
+    use std::path::Path;
+
+    fn temp_manager() -> (tempfile::TempDir, ClassifiedMemoryManager) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut mgr = ClassifiedMemoryManager::new(dir.path().to_path_buf());
+        mgr.initialize().expect("initialize");
+        mgr.load_index().expect("load_index");
+        (dir, mgr)
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn test_add_local_memory_stores_user_memory() {
+        let (dir, mut mgr) = temp_manager();
+        let out = add_local_memory(&mut mgr, &args(&["user", "T", "::", "hello world"]));
+        assert!(
+            out.starts_with("Stored [user]"),
+            "unexpected output: {}",
+            out
+        );
+        let user_dir = dir.path().join("user");
+        let md: Vec<_> = std::fs::read_dir(&user_dir)
+            .expect("read user dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        assert_eq!(md.len(), 1, "expected exactly one .md file in user dir");
+        let content = std::fs::read_to_string(md[0].path()).expect("read stored memory");
+        assert!(content.contains("hello world"), "content: {}", content);
+    }
+
+    #[test]
+    fn test_add_local_memory_empty_content() {
+        let (_dir, mut mgr) = temp_manager();
+        let out = add_local_memory(&mut mgr, &args(&["user", "T", "::", ""]));
+        assert!(
+            out.starts_with("Nothing to remember"),
+            "unexpected output: {}",
+            out
+        );
+    }
+
+    #[test]
+    fn test_add_local_memory_unknown_type() {
+        let (_dir, mut mgr) = temp_manager();
+        let out = add_local_memory(&mut mgr, &args(&["bogus", "T", "::", "hello world"]));
+        assert!(
+            out.starts_with("Unknown memory type"),
+            "unexpected output: {}",
+            out
+        );
+        // 失败路径不应落盘
+        assert!(!Path::new(&_dir.path().join("bogus")).exists());
+    }
+}
