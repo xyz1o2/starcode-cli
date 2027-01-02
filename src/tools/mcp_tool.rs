@@ -64,6 +64,82 @@ async fn refresh_runtime_inner(
     }
 }
 
+/// `.star/mcp-output/` 配额：最多保留的文件数与总字节数。
+/// 落盘前按修改时间删除最旧文件，直到回到上限以内。
+const MCP_OUTPUT_MAX_FILES: usize = 100;
+const MCP_OUTPUT_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+
+/// 纯函数：目录当前是否超过配额（需要清理）。
+fn mcp_output_should_prune(
+    file_count: usize,
+    total_bytes: u64,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> bool {
+    file_count > max_files || total_bytes > max_total_bytes
+}
+
+/// 清理 `dir` 下最旧的文件，使文件数 ≤ `max_files` 且总大小 ≤ `max_total_bytes`。
+///
+/// 只处理普通文件；目录不存在返回 `Ok(0)`。删除单个文件失败时继续尝试其余文件，
+/// 最后返回首个错误（调用方只记日志，不阻断落盘）。返回成功删除的文件数。
+fn prune_mcp_output_dir(
+    dir: &std::path::Path,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<usize, std::io::Error> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((modified, entry.path(), meta.len()));
+    }
+    let mut total_bytes: u64 = files.iter().map(|(_, _, len)| *len).sum();
+    if !mcp_output_should_prune(files.len(), total_bytes, max_files, max_total_bytes) {
+        return Ok(0);
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut remaining = files.len();
+    let mut removed = 0usize;
+    let mut first_error: Option<std::io::Error> = None;
+    for (_, path, len) in files {
+        if !mcp_output_should_prune(remaining, total_bytes, max_files, max_total_bytes) {
+            break;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                removed += 1;
+                remaining -= 1;
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                remaining -= 1;
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+            Err(err) => {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[MCP-output] failed to remove {}: {}",
+                    path.display(),
+                    err
+                ));
+                first_error.get_or_insert(err);
+            }
+        }
+    }
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(removed),
+    }
+}
+
 #[cfg(test)]
 mod p1_tests {
     use super::*;
@@ -1069,6 +1145,23 @@ impl ToolInvocation for McpToolInvocation {
                     if output.len() > MCP_OUTPUT_SPILL_THRESHOLD {
                         let output_dir = crate::core::utils::paths::current_project_star_dir()
                             .join("mcp-output");
+                        // 落盘前清理最旧文件，保证目录文件数与总大小有上限。
+                        // 清理失败只记日志，绝不阻断本次落盘。
+                        let prune_dir = output_dir.clone();
+                        if let Err(err) = tokio::task::spawn_blocking(move || {
+                            prune_mcp_output_dir(
+                                &prune_dir,
+                                MCP_OUTPUT_MAX_FILES,
+                                MCP_OUTPUT_MAX_TOTAL_BYTES,
+                            )
+                        })
+                        .await
+                        {
+                            crate::utils::logging::append_debug_log_line(&format!(
+                                "[MCP-output] prune task failed: {}",
+                                err
+                            ));
+                        }
                         tokio::fs::create_dir_all(&output_dir).await?;
                         let output_path = output_dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
                         crate::core::utils::atomic_file::atomic_write_async(
@@ -1122,5 +1215,93 @@ impl ToolInvocation for McpToolInvocation {
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod mcp_output_prune_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_output_should_prune_boundaries() {
+        assert!(!mcp_output_should_prune(0, 0, 100, 1024));
+        assert!(!mcp_output_should_prune(100, 1024, 100, 1024));
+        assert!(mcp_output_should_prune(101, 0, 100, 1024));
+        assert!(!mcp_output_should_prune(100, 1024, 100, 1024));
+        assert!(mcp_output_should_prune(1, 1025, 100, 1024));
+        assert!(!mcp_output_should_prune(1, 1024, 100, 1024));
+    }
+
+    #[test]
+    fn prune_mcp_output_dir_enforces_file_count_and_keeps_newest() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("mcp-output");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..6u64 {
+            let path = dir.join(format!("{i}.txt"));
+            std::fs::write(&path, vec![b'x'; 10]).unwrap();
+            let mtime = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + i * 10);
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(mtime).unwrap();
+            paths.push(path);
+        }
+
+        let removed = prune_mcp_output_dir(&dir, 3, 1024).unwrap();
+        assert_eq!(removed, 3);
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining.len(), 3);
+        for old in &paths[..3] {
+            assert!(!old.exists(), "oldest files must be removed");
+        }
+        for new in &paths[3..] {
+            assert!(new.exists(), "newest files must be kept");
+        }
+    }
+
+    #[test]
+    fn prune_mcp_output_dir_enforces_total_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("mcp-output");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4u64 {
+            let path = dir.join(format!("{i}.txt"));
+            std::fs::write(&path, vec![b'y'; 100]).unwrap();
+            let mtime = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + i * 10);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+
+        let removed = prune_mcp_output_dir(&dir, 100, 250).unwrap();
+        assert_eq!(removed, 2);
+        let total: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(total <= 250);
+        assert!(dir.join("2.txt").exists() && dir.join("3.txt").exists());
+        assert!(!dir.join("0.txt").exists() && !dir.join("1.txt").exists());
+    }
+
+    #[test]
+    fn prune_mcp_output_dir_missing_dir_and_under_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        assert_eq!(prune_mcp_output_dir(&missing, 1, 1).unwrap(), 0);
+
+        let dir = root.path().join("mcp-output");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"abc").unwrap();
+        assert_eq!(prune_mcp_output_dir(&dir, 100, 100).unwrap(), 0);
+        assert!(dir.join("a.txt").exists());
     }
 }

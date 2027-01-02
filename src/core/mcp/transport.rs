@@ -5,9 +5,120 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+
+/// 单条 MCP 消息（stdio 单行、HTTP 响应体）允许的最大字节数。
+/// 超出即拒绝，避免恶意或故障服务器用超长消息把进程读爆内存。
+const MAX_MCP_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 纯函数：消息负载字节数是否在上限内（上限本身允许）。
+fn mcp_message_within_limit(len: usize) -> bool {
+    len <= MAX_MCP_MESSAGE_BYTES
+}
+
+/// 有界读取一行的结果。
+enum BoundedLine {
+    /// 读到 EOF 且没有剩余数据。
+    Eof,
+    /// 完整的一行（含结尾换行符，若有）。
+    Line(Vec<u8>),
+    /// 该行负载超过上限。
+    TooLong,
+}
+
+/// 从带缓冲的异步读端读取一行，负载（不含换行符）不得超过 [`MAX_MCP_MESSAGE_BYTES`]。
+///
+/// - 返回 `TooLong` 时，若 `drain_overflow` 为 true 会继续丢弃该行剩余字节直到换行，
+///   保持流对齐（用于 stderr 日志这类可以继续读的场景）；为 false 时立即返回、
+///   不再消耗读端（用于 stdio 消息通道，调用方会因此结束读取任务）。
+async fn read_bounded_line<R>(reader: &mut R, drain_overflow: bool) -> std::io::Result<BoundedLine>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(buf)
+            });
+        }
+        let newline = available.iter().position(|&b| b == b'\n');
+        let consumed = newline.map(|pos| pos + 1).unwrap_or(available.len());
+        let payload_len = if newline.is_some() {
+            consumed - 1
+        } else {
+            consumed
+        };
+        if !mcp_message_within_limit(payload_len)
+            || !mcp_message_within_limit(buf.len().saturating_add(payload_len))
+        {
+            if !drain_overflow {
+                return Ok(BoundedLine::TooLong);
+            }
+            reader.consume(consumed);
+            if newline.is_none() {
+                loop {
+                    let avail = reader.fill_buf().await?;
+                    if avail.is_empty() {
+                        break;
+                    }
+                    match avail.iter().position(|&b| b == b'\n') {
+                        Some(pos) => {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        None => {
+                            let n = avail.len();
+                            reader.consume(n);
+                        }
+                    }
+                }
+            }
+            return Ok(BoundedLine::TooLong);
+        }
+        buf.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if newline.is_some() {
+            return Ok(BoundedLine::Line(buf));
+        }
+    }
+}
+
+/// 有界读取 HTTP 响应体：先看 `Content-Length`，再按块累加，超限即返回 `Err`。
+async fn read_http_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, McpError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "MCP HTTP response body exceeds limit (Content-Length: {} bytes > {} bytes)",
+                len, max_bytes
+            )
+            .into());
+        }
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed to read response body: {}", e))?
+    {
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(
+                format!("MCP HTTP response body exceeds limit ({} bytes)", max_bytes).into(),
+            );
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 #[async_trait]
 pub trait Transport: Send + Sync {
@@ -88,15 +199,20 @@ impl Transport for StdioTransport {
         if let Some(stderr) = child.stderr.take() {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(stderr);
-                let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => break,
-                        Ok(_) => {
+                    match read_bounded_line(&mut reader, true).await {
+                        Ok(BoundedLine::Eof) => break,
+                        Ok(BoundedLine::Line(bytes)) => {
+                            let line = String::from_utf8_lossy(&bytes);
                             crate::utils::logging::append_debug_log_line(&format!(
                                 "[MCP-stderr] {}",
                                 line.trim()
+                            ));
+                        }
+                        Ok(BoundedLine::TooLong) => {
+                            crate::utils::logging::append_debug_log_line(&format!(
+                                "[MCP-stderr] <line exceeded {} bytes, truncated>",
+                                MAX_MCP_MESSAGE_BYTES
                             ));
                         }
                         Err(_) => break,
@@ -134,14 +250,20 @@ impl Transport for StdioTransport {
             state.reader.clone().ok_or("Not connected")?
         };
 
-        let mut line = String::new();
-        let bytes_read = reader.lock().await.read_line(&mut line).await?;
+        let bytes = match read_bounded_line(&mut *reader.lock().await, false).await? {
+            BoundedLine::Eof => return Ok(None), // EOF
+            BoundedLine::Line(bytes) => bytes,
+            BoundedLine::TooLong => {
+                return Err(format!(
+                    "MCP message exceeds limit ({} bytes)",
+                    MAX_MCP_MESSAGE_BYTES
+                )
+                .into());
+            }
+        };
+        let line = String::from_utf8_lossy(&bytes);
 
-        if bytes_read == 0 {
-            return Ok(None); // EOF
-        }
-
-        let value: Value = serde_json::from_str(&line)
+        let value: Value = serde_json::from_str(line.trim_end_matches(['\r', '\n']))
             .map_err(|e| format!("Failed to parse JSON: {} | Line: {}", e, line))?;
         Ok(Some(value))
     }
@@ -525,24 +647,16 @@ impl Transport for StreamableHttpTransport {
             .to_string();
 
         let mut buf = self.buffer.lock().await;
+        let body = read_http_body_bounded(resp, MAX_MCP_MESSAGE_BYTES).await?;
         if content_type.contains("text/event-stream") {
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| format!("Failed to read SSE body: {}", e))?;
+            let text = String::from_utf8_lossy(&body);
             for v in parse_sse_data(&text) {
                 buf.push_back(v);
             }
-        } else {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("Failed to read response body: {}", e))?;
-            if !bytes.is_empty() {
-                let v: Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("Failed to parse JSON response: {}", e))?;
-                buf.push_back(v);
-            }
+        } else if !body.is_empty() {
+            let v: Value = serde_json::from_slice(&body)
+                .map_err(|e| format!("Failed to parse JSON response: {}", e))?;
+            buf.push_back(v);
         }
 
         if !status.is_success() && status.as_u16() != 202 {
@@ -575,6 +689,7 @@ impl Transport for StreamableHttpTransport {
 mod tests {
     use super::*;
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -656,5 +771,96 @@ mod tests {
                 connection = other.accept() => panic!("cross-origin redirect followed: {}", connection.is_ok()),
             }
         }).await.expect("HTTP fixture timed out");
+    }
+
+    #[test]
+    fn mcp_message_limit_boundary() {
+        assert!(mcp_message_within_limit(0));
+        assert!(mcp_message_within_limit(MAX_MCP_MESSAGE_BYTES));
+        assert!(!mcp_message_within_limit(MAX_MCP_MESSAGE_BYTES + 1));
+        assert_eq!(MAX_MCP_MESSAGE_BYTES, 8 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn bounded_line_accepts_line_at_limit_and_rejects_over_limit() {
+        let exact = vec![b'a'; MAX_MCP_MESSAGE_BYTES];
+        let mut reader = BufReader::new(&exact[..]);
+        match read_bounded_line(&mut reader, false).await.unwrap() {
+            BoundedLine::Line(bytes) => assert_eq!(bytes.len(), MAX_MCP_MESSAGE_BYTES),
+            _ => panic!("line at limit must be accepted"),
+        }
+
+        let mut over = vec![b'a'; MAX_MCP_MESSAGE_BYTES + 1];
+        over.push(b'\n');
+        let mut reader = BufReader::new(&over[..]);
+        assert!(matches!(
+            read_bounded_line(&mut reader, false).await.unwrap(),
+            BoundedLine::TooLong
+        ));
+
+        let mut empty = BufReader::new(&b""[..]);
+        assert!(matches!(
+            read_bounded_line(&mut empty, false).await.unwrap(),
+            BoundedLine::Eof
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_line_drains_oversized_line_and_keeps_stream_aligned() {
+        let mut data = vec![b'x'; MAX_MCP_MESSAGE_BYTES + 10];
+        data.push(b'\n');
+        data.extend_from_slice(b"ok\n");
+        let mut reader = BufReader::new(&data[..]);
+        assert!(matches!(
+            read_bounded_line(&mut reader, true).await.unwrap(),
+            BoundedLine::TooLong
+        ));
+        match read_bounded_line(&mut reader, true).await.unwrap() {
+            BoundedLine::Line(bytes) => assert_eq!(bytes, b"ok\n"),
+            _ => panic!("next line must remain readable after draining"),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_body_limit_rejects_declared_and_streamed_oversize() {
+        async fn serve_once(response: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = socket.read(&mut req_buf).await;
+                let _ = socket.write_all(&response).await;
+            });
+            format!("http://{}/", addr)
+        }
+
+        // 声明的 Content-Length 超过上限：不读 body 直接拒绝。
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n{}".to_vec(),
+        )
+        .await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        let err = read_http_body_bounded(resp, 16).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"));
+
+        // 未声明长度（chunked）的流式 body 超限：累加时拒绝。
+        let mut chunked = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for _ in 0..8 {
+            chunked.extend_from_slice(b"10\r\n0123456789abcdef\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let url = serve_once(chunked).await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        let err = read_http_body_bounded(resp, 64).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"));
+
+        // 上限内的小 body 正常返回。
+        let url = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+        )
+        .await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(read_http_body_bounded(resp, 64).await.unwrap(), b"{}");
     }
 }
