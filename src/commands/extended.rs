@@ -439,12 +439,10 @@ pub async fn debug_tools(mut ctx: CommandContext<'_>, _args: Vec<String>) -> Com
             .as_ref()
             .map(|tc| tc.function.name.as_str())
             .unwrap_or("unknown");
-        lines.push(format!(
-            "  {}. {} - {}",
-            i + 1,
-            name,
-            &entry.content[..entry.content.len().min(80)]
-        ));
+        // 按字符截断：`content` 含多字节字符时按字节切片会落在字符内部并 panic，
+        // 而本函数跑在 UI 主线程上，panic 会直接带走整个 TUI 进程。
+        let preview: String = entry.content.chars().take(80).collect();
+        lines.push(format!("  {}. {} - {}", i + 1, name, preview));
     }
     push_msg(&mut ctx, lines.join("\n"));
     Ok(())
@@ -3648,5 +3646,50 @@ mod conversation_parity_tests {
             state.chat_history.last().unwrap().content,
             "No messages to summarize."
         );
+    }
+}
+
+#[cfg(test)]
+mod debug_tools_tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    /// 多字节 content 上按字节切片会 panic（且发生在 UI 主线程上）。
+    #[tokio::test]
+    async fn debug_tools_truncates_multibyte_content_by_chars() {
+        let mut state = crate::ui::state::ChatState::test_fixture();
+        let content: String = "中".repeat(100);
+        assert_eq!(content.len(), 300);
+        let tool_call = crate::types::StarToolCall {
+            id: "call_1".to_string(),
+            call_type: "function".to_string(),
+            function: crate::types::StarToolCallFunction {
+                name: "Bash".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        state.chat_history.push(crate::types::ChatEntry::tool_call(
+            content.clone(),
+            tool_call,
+        ));
+        let (tx, _rx) = mpsc::channel(1);
+
+        debug_tools(
+            CommandContext {
+                state: &mut state,
+                agent_tx: &tx,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("debug_tools should succeed");
+
+        let reply = &state.chat_history.last().expect("reply").content;
+        assert!(reply.contains("Tool call history (1 calls):"), "{reply}");
+        assert!(
+            reply.contains(&format!("  1. Bash - {}", "中".repeat(80))),
+            "{reply}"
+        );
+        assert!(!reply.contains("中".repeat(81).as_str()));
     }
 }

@@ -684,24 +684,16 @@ simple_command_wrapper!(
     crate::commands::remote::execute_remote_command
 );
 
+/// 把 `/commit-and-push` 后面的参数解析成 `GitCommand`。
+///
+/// clap 要求 argv[0] 是程序名、argv[1] 是子命令名，而子命令本身就叫
+/// `commit-and-push`，所以前缀必须出现两次（旧代码用两次 `chain` 表达同一件事，
+/// 解析实现收在 `commands::git` 里，见 `parse_commit_and_push_args`）。
 async fn git_wrapper(args: Vec<String>) -> CommandResult {
-    let cmd = clap::Command::new("commit-and-push");
-    let cmd = crate::commands::git::GitCommand::augment_subcommands(cmd);
-
-    let cli_args = std::iter::once("commit-and-push".to_string())
-        .chain(std::iter::once("commit-and-push".to_string()))
-        .chain(args);
-
-    match cmd.try_get_matches_from(cli_args) {
-        Ok(matches) => {
-            let git_cmd = crate::commands::git::GitCommand::from_arg_matches(&matches)
-                .map_err(|e| e.to_string())?;
-            crate::commands::git::execute_git_command(git_cmd)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        Err(e) => Err(e.render().to_string()),
-    }
+    let git_cmd = crate::commands::git::parse_commit_and_push_args(args)?;
+    crate::commands::git::execute_git_command(git_cmd)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn git_ext_wrapper(ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult {
@@ -959,6 +951,18 @@ mod sandbox_command_tests {
         assert!(!session.enabled());
         assert!(!state.sandbox_enabled);
     }
+}
+
+/// `git_wrapper` 解析失败时返回 clap 渲染的错误，而不是 panic 或执行 git。
+#[tokio::test]
+async fn git_wrapper_rejects_unknown_flags_before_running_git() {
+    let err = git_wrapper(vec!["--definitely-not-a-flag".to_string()])
+        .await
+        .expect_err("unknown flag must fail to parse");
+    assert!(
+        err.contains("unexpected argument") || err.contains("--definitely-not-a-flag"),
+        "unexpected clap error: {err}"
+    );
 }
 
 /// 参数采用 JSON 数组传给回合内技能分派，不再次按空白或 shell 规则拆分。
