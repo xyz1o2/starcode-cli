@@ -1879,9 +1879,16 @@ impl StarAgentRunner {
     }
 }
 
+/// Completed 路径交给主模型上下文的正文：取子代理最终回答，但必须**有界**。
+///
+/// `final_answer_in` 为保留尾部结论返回完整原文（终态记录的 `partial_result_full`
+/// 与 `.txt` 交接包需要它）；而 `SubAgentResult.output` 会进入 `Agent` 工具的
+/// `llm_content`（`Agent` 在工具结果预算里豁免）以及 `<task-notification>`，所以
+/// 这里统一收敛到 `MAX_PARTIAL_CHARS`，超限时带 `… (truncated)` 标记。
 fn run_data_text_or_rendered(run_data: &SubAgentRunData, rendered: &str) -> String {
     super::handoff::final_answer_in(&run_data.session_messages)
         .filter(|s| !s.trim().is_empty())
+        .map(|s| super::handoff::bounded_for_main(&s))
         .unwrap_or_else(|| rendered.to_string())
 }
 
@@ -4882,10 +4889,9 @@ impl AsyncSubagentRunner {
             Err(e) => e.handoff.as_deref().cloned(),
         };
         if let Some(handoff) = handoff {
-            let text = match &out {
-                Ok(r) => r.output.clone(),
-                Err(_) => handoff.render_terminal_package(),
-            };
+            // 落盘的 `.txt` 交接包写完整结论；`r.output` 是进主上下文的有界版本，
+            // 不能拿来写终态记录，否则 8K 截断会把尾部结论从落盘包里丢掉。
+            let text = handoff.render_terminal_package();
             let paused = handoff.status == HandoffStatus::Paused;
             let status = notification_status_for(&handoff);
             let out_path = self.output_file(&aid);

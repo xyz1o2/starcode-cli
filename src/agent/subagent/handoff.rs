@@ -12,7 +12,17 @@ const MAX_EVIDENCE_ITEM_CHARS: usize = 600;
 /// 单次证据链的总字符上限（按字符计，不是字节）。
 const MAX_EVIDENCE_TOTAL_CHARS: usize = 6_000;
 /// 进入主模型上下文的摘要上限（字符）。完整文本另存 `partial_result_full`。
-const MAX_PARTIAL_CHARS: usize = 8_000;
+pub(crate) const MAX_PARTIAL_CHARS: usize = 8_000;
+
+/// 把进入主模型上下文的正文收敛到 [`MAX_PARTIAL_CHARS`]。
+///
+/// 完成态与部分完成态共用同一上限：`final_answer_in` 返回完整原文，是为了写入终态
+/// 记录的 `partial_result_full` 与 `.txt` 交接包；但 `SubAgentResult.output`、
+/// `Agent` 工具的 `llm_content` 以及 `<task-notification>` 都会进入主模型上下文，
+/// 而 `Agent` 在工具结果预算里是豁免的，所以这里必须有界（超限带 `… (truncated)` 标记）。
+pub(crate) fn bounded_for_main(text: &str) -> String {
+    truncate_chars(text, MAX_PARTIAL_CHARS)
+}
 
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -34,10 +44,7 @@ fn bounded_summary(text: &str) -> (String, Option<String>) {
     if text.chars().count() <= MAX_PARTIAL_CHARS {
         (text.to_string(), None)
     } else {
-        (
-            truncate_chars(text, MAX_PARTIAL_CHARS),
-            Some(text.to_string()),
-        )
+        (bounded_for_main(text), Some(text.to_string()))
     }
 }
 
@@ -59,8 +66,10 @@ fn current_task_start(messages: &[StarMessage]) -> usize {
 
 /// 判断给定消息列表在本轮任务之后是否给出了无工具调用的助手结论文本。
 ///
-/// 返回**完整**文本（不截断）：完成态它是交付正文；部分完成时由 `build_handoff`
-/// 截出有界摘要并把完整文本存入终态记录，避免第 16 轮总结尾部结论被 8K 截断丢掉。
+/// 返回**完整**文本（不截断）：完成态它是交付正文；完成态与部分完成态都由
+/// `build_handoff` 截出有界摘要并把完整文本存入终态记录，避免第 16 轮总结尾部结论被 8K 截断丢掉。
+/// 调用方若要把返回值放进主模型上下文（`SubAgentResult.output`），必须经过
+/// [`bounded_for_main`]。
 pub(crate) fn final_answer_in(messages: &[StarMessage]) -> Option<String> {
     let start = current_task_start(messages);
     messages[start..]
@@ -462,5 +471,73 @@ mod tests {
         // 结果按时间顺序排列（最旧在前、最新在后）。
         let last = evidence.last().unwrap();
         assert!(last.contains("EVIDENCE_ITEM_11"), "{last}");
+    }
+
+    /// Completed 路径：主上下文有界（≤ 8K + 截断标记），完整原文在 `partial_result_full`
+    /// 与终态 `.txt` 包里。
+    #[test]
+    fn completed_long_final_answer_is_bounded_for_main() {
+        let full = format!(
+            "COMPLETED_HEAD {} COMPLETED_TAIL_CONCLUSION",
+            "结论".repeat(4_000)
+        );
+        assert!(full.chars().count() > MAX_PARTIAL_CHARS);
+        let messages = vec![
+            StarMessage::user("audit the repo"),
+            StarMessage::assistant(full.clone()),
+        ];
+        let h = build_handoff(HandoffContext {
+            task_id: "agent-completed-long".into(),
+            attempt: 1,
+            resumed_from: None,
+            origin_task_id: None,
+            remaining_turn_budget: None,
+            status: HandoffStatus::Completed,
+            reason: "Subagent completed its task and returned a final handoff".into(),
+            messages,
+            streamed_text: String::new(),
+            turns_used: 3,
+            max_rounds: 24,
+            requests_used: 3,
+            request_budget: Some(40),
+            tool_use_count: 2,
+            total_tokens: 300,
+            duration_ms: 900,
+            checkpoint_saved: true,
+            is_explorer: true,
+        });
+        assert_eq!(h.status, HandoffStatus::Completed);
+        // 主上下文的有界摘要：不超上限、带标记、不含尾部。
+        assert!(h.partial_result.chars().count() <= MAX_PARTIAL_CHARS + 16);
+        assert!(h.partial_result.ends_with("… (truncated)"));
+        assert!(h.partial_result.contains("COMPLETED_HEAD"));
+        assert!(!h.partial_result.contains("COMPLETED_TAIL_CONCLUSION"));
+        // 完整原文留在终态记录字段与落盘包。
+        assert_eq!(h.partial_result_full.as_deref(), Some(full.as_str()));
+        let terminal = h.render_terminal_package();
+        assert!(terminal.contains("COMPLETED_TAIL_CONCLUSION"), "{terminal}");
+        assert!(h.render_for_detail().contains("COMPLETED_TAIL_CONCLUSION"));
+        // 主上下文文本不含尾部结论，并说明完整版位置。
+        let main = h.render_for_main();
+        assert!(main.contains("Summary truncated"));
+        assert!(!main.contains("COMPLETED_TAIL_CONCLUSION"), "{main}");
+    }
+
+    /// `bounded_for_main` 是 Completed 输出进主上下文的统一入口：超限截断并带标记，
+    /// 未超限原样返回且不带标记。
+    #[test]
+    fn bounded_for_main_marks_only_overlong_text() {
+        let short = "short final answer";
+        assert_eq!(bounded_for_main(short), short);
+        assert!(!bounded_for_main(short).contains("(truncated)"));
+
+        let long = format!("HEAD {} TAIL", "字".repeat(MAX_PARTIAL_CHARS + 100));
+        let bounded = bounded_for_main(&long);
+        assert!(bounded.chars().count() <= MAX_PARTIAL_CHARS + 16);
+        assert!(bounded.ends_with("… (truncated)"));
+        assert!(!bounded.contains("TAIL"));
+        // 边界值：恰好等于上限不截断。
+        let exact = "x".repeat(MAX_PARTIAL_CHARS);
+        assert_eq!(bounded_for_main(&exact), exact);
     }
 }

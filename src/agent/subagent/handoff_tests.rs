@@ -2579,3 +2579,60 @@ async fn system_wakeup_does_not_forge_user_message_but_consumes_notification() {
     // 队列已被 drain。
     assert_eq!(queue.lock().await.pending_count(), 0);
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// 12. Completed 子代理最终结论超过 8K 上限：主上下文/通知有界，完整原文留在终态记录
+// ────────────────────────────────────────────────────────────────────────────
+
+/// 741a92c 为保留 partial 尾部结论把 `final_answer_in` 改为返回完整文本，但 Completed
+/// 路径的 `result.output` 直接进入主上下文（Agent 在工具结果预算里豁免）。这里用真实
+/// SSE 模拟超长最终报告，验证 Completed 的 `result.output` 被收敛到 8K 且有截断标记，
+/// 同时 `handoff.partial_result_full` 与 `.txt` 交接包保留完整原文。
+#[tokio::test]
+async fn completed_long_final_answer_is_bounded_for_main_and_full_text_is_persisted() {
+    let _guard = GlobalConfigGuard::new();
+    let dir = tempfile::tempdir().unwrap();
+    let config = make_config(dir.path(), Some(vec![])).await;
+
+    let full = format!(
+        "COMPLETED_HEAD {} COMPLETED_TAIL_CONCLUSION",
+        "结论".repeat(4_000)
+    );
+    assert!(full.chars().count() > 8_000);
+    let provider = MockProvider::start(vec![MockStep::Text(full.clone())]).await;
+    let result = runner_run_with_lineage(
+        &config,
+        &provider,
+        SubAgentRequest::new("Report the audit findings")
+            .with_identity("agent-completed-long")
+            .with_max_rounds(4),
+    )
+    .await;
+
+    let h = result.handoff.as_ref().expect("completed handoff");
+    assert_eq!(h.status, HandoffStatus::Completed, "reason: {}", h.reason);
+
+    // 进入主上下文的正文有界：不超过 8K + 截断标记，且不含尾部结论。
+    assert!(result.output.chars().count() <= 8_000 + 16);
+    assert!(result.output.ends_with("… (truncated)"));
+    assert!(result.output.contains("COMPLETED_HEAD"));
+    assert!(!result.output.contains("COMPLETED_TAIL_CONCLUSION"));
+
+    // 完整原文保留在终态记录字段与落盘 `.txt` 交接包。
+    assert_eq!(h.partial_result_full.as_deref(), Some(full.as_str()));
+    let stored = super::tasks::SubagentTask::load_final(
+        &config.storage().project_subagent_outputs_dir(),
+        "agent-completed-long",
+    )
+    .await
+    .unwrap()
+    .expect("terminal task record");
+    assert!(stored.handoff.is_some());
+    let persisted = tokio::fs::read_to_string(&stored.output_file)
+        .await
+        .unwrap();
+    assert!(
+        persisted.contains("COMPLETED_TAIL_CONCLUSION"),
+        "terminal package must keep the full conclusion"
+    );
+}
