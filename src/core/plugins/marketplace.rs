@@ -224,7 +224,16 @@ pub fn marketplace_root(project_root: &Path, name: &str) -> PathBuf {
     marketplaces_dir(project_root).join(sanitize_marketplace_name(name))
 }
 
+/// 把 marketplace 名清洗成单个目录名：只保留字母数字、`-`、`_`、`.`，
+/// 其余字符替换成 `_`。
+///
+/// `.` 与 `..` 是目录遍历组件，清洗后必须退化成 `_`/`__`，绝不能原样返回：
+/// `marketplaces_dir().join("..")` 在词法上仍 `starts_with(marketplaces_dir())`，
+/// 实际却解析到 `.star/extensions`，后续 `force_remove_dir_all` 会整目录删除。
 fn sanitize_marketplace_name(name: &str) -> String {
+    if name == "." || name == ".." {
+        return "_".repeat(name.len());
+    }
     name.chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
@@ -234,6 +243,101 @@ fn sanitize_marketplace_name(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// marketplace 名是否可安全地当作 `marketplaces_dir` 下的单级目录名。
+///
+/// 拒绝空串、`.`、`..`、含路径分隔符或清洗后不是单级 Normal 组件的名字。
+/// 用于删除/更新/落位等会触碰文件系统的入口；`marketplace_root` 保持纯词法
+/// 语义供读取路径复用。
+fn validate_marketplace_name(name: &str) -> Result<(), String> {
+    let invalid = || format!("invalid marketplace name: {:?}", name);
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(invalid());
+    }
+    if name.contains('/') || name.contains('\\') {
+        return Err(invalid());
+    }
+    let sanitized = sanitize_marketplace_name(name);
+    let mut components = Path::new(&sanitized).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+/// 把 `dir` 规范化成真实路径：优先 `canonicalize`，目录尚不存在时逐级向上找
+/// 已存在的祖先，再拼回剩余组件（不解析 `..`——那些组件已在调用前被拒绝）。
+fn canonical_or_resolved(dir: &Path) -> Option<PathBuf> {
+    let mut existing = dir.to_path_buf();
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let mut out = canonical;
+            for component in missing.iter().rev() {
+                out.push(component);
+            }
+            return Some(out);
+        }
+        let name = existing.file_name()?.to_os_string();
+        missing.push(name);
+        if !existing.pop() {
+            return None;
+        }
+    }
+}
+
+/// 删除 marketplace 目录前的纵深防御：目录名必须合法、不得含 `..` 等遍历组件，
+/// 且解析后的真实路径必须仍在 `marketplaces_dir` 内。
+async fn ensure_removable_marketplace_root(
+    project_root: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    validate_marketplace_name(name)?;
+    let root = marketplace_root(project_root, name);
+    if root
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("invalid marketplace name: {:?}", name));
+    }
+    let cache_root = canonical_or_resolved(&marketplaces_dir(project_root))
+        .ok_or_else(|| format!("failed to resolve marketplace cache dir for {:?}", name))?;
+    let resolved = canonical_or_resolved(&root)
+        .ok_or_else(|| format!("failed to resolve marketplace dir for {:?}", name))?;
+    // 必须严格位于缓存目录之下：等于缓存目录本身（如名字被清洗成空组件）也不允许。
+    if resolved == cache_root || !resolved.starts_with(&cache_root) {
+        return Err(format!(
+            "refusing to remove marketplace outside cache dir: {:?}",
+            name
+        ));
+    }
+    Ok(root)
+}
+
+/// 判断 zip 条目的相对路径是否可以安全落盘：拒绝绝对路径、盘符/前缀、以及
+/// 任何 `..` 组件。`Path::starts_with` 只是词法组件比较，不会解析 `..`，
+/// 因此不能靠它挡 zip-slip。
+fn zip_entry_is_unsafe(rel: &str) -> bool {
+    if rel.is_empty() {
+        return true;
+    }
+    // zip 规范用 `/` 分隔；Windows 反斜杠在 Linux/macOS 上可能被当作普通字符，
+    // 但在 Windows 上同样是分隔符，所以两种都视为分隔符检查。
+    let normalized = rel.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return true;
+    }
+    let mut has_normal = false;
+    for component in Path::new(&normalized).components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            // ParentDir / RootDir / Prefix 一律拒绝
+            _ => return true,
+        }
+    }
+    !has_normal
 }
 
 pub async fn load_marketplaces(project_root: &Path) -> Result<Vec<PluginMarketplace>, String> {
@@ -363,10 +467,15 @@ pub async fn add_marketplace(
                 .unwrap_or_else(|| "marketplace".to_string())
         });
 
-    // git 源：挪到正式目录名
+    // git 源：挪到正式目录名。名字来自远端 marketplace.json，必须先校验，
+    // 否则 `..` 之类的名字会让 move_dir_into_place 的强制清空删掉缓存目录之外的内容。
     let final_root = if is_local_source(source) {
         local_dir.clone()
     } else {
+        if let Err(e) = validate_marketplace_name(&name) {
+            let _ = force_remove_dir_all(&local_dir).await;
+            return Err(e);
+        }
         let final_root = marketplace_root(project_root, &name);
         ensure_parent(&final_root).await?;
         move_dir_into_place(&local_dir, &final_root).await?;
@@ -391,6 +500,8 @@ pub async fn add_marketplace(
 
 /// 移除 marketplace（同时删除其克隆目录，若在管理目录内）。
 pub async fn remove_marketplace(project_root: &Path, name: &str) -> Result<bool, String> {
+    // 非法名字先拒绝，避免配置被改写后再在路径上出事。
+    validate_marketplace_name(name)?;
     let mut list = load_marketplaces(project_root).await?;
     let before = list.len();
     list.retain(|m| m.name != name);
@@ -399,8 +510,8 @@ pub async fn remove_marketplace(project_root: &Path, name: &str) -> Result<bool,
     }
     save_marketplaces(project_root, &list).await?;
 
-    let cloned = marketplace_root(project_root, name);
-    if cloned.exists() && cloned.starts_with(marketplaces_dir(project_root)) {
+    let cloned = ensure_removable_marketplace_root(project_root, name).await?;
+    if cloned.exists() {
         let _ = force_remove_dir_all(&cloned).await;
     }
     Ok(true)
@@ -731,6 +842,8 @@ pub async fn fetch_official_marketplace_from_gcs(
         use std::io::Read;
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes2[..]))
             .map_err(|e| format!("zip parse: {}", e))?;
+        let staging_root = canonical_or_resolved(&staging2)
+            .ok_or_else(|| format!("failed to resolve staging dir: {}", staging2.display()))?;
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
@@ -747,9 +860,21 @@ pub async fn fetch_official_marketplace_from_gcs(
             if rel.is_empty() || rel.ends_with('/') {
                 continue;
             }
+            // zip-slip 防护（两层）：
+            // 1. 相对路径不得含 `..`、绝对路径、盘符/前缀；`Path::starts_with`
+            //    只是词法组件比较，不解析 `..`，单独使用挡不住 zip-slip。
+            if zip_entry_is_unsafe(&rel) {
+                return Err(format!("zip-slip entry rejected: {}", name));
+            }
+            // 2. 纵深防御：用 zip crate 的 enclosed_name 再验一次，并断言目标解析后的
+            //    真实路径仍在 staging 内（父目录可能是指向 staging 之外的符号链接）。
+            if entry.enclosed_name().is_none() {
+                return Err(format!("zip-slip entry rejected: {}", name));
+            }
             let dest = staging2.join(&rel);
-            // zip-slip 防护：解析后的目标必须仍在 staging 内
-            if !dest.starts_with(&staging2) {
+            let resolved_dest = canonical_or_resolved(&dest)
+                .ok_or_else(|| format!("failed to resolve zip destination: {}", dest.display()))?;
+            if resolved_dest == staging_root || !resolved_dest.starts_with(&staging_root) {
                 return Err(format!("zip-slip entry rejected: {}", name));
             }
             if entry.is_dir() {
@@ -841,8 +966,8 @@ pub async fn update_marketplace(project_root: &Path, name: &str) -> Result<Strin
         }
     }
 
-    let cloned = marketplace_root(project_root, name);
-    if cloned.starts_with(marketplaces_dir(project_root)) {
+    let cloned = ensure_removable_marketplace_root(project_root, name).await?;
+    if cloned.exists() {
         force_remove_dir_all(&cloned).await?;
     }
     // 复用 add_marketplace 的克隆 + 校验逻辑；配置条目已存在会按 name 去重
@@ -956,5 +1081,234 @@ mod tests {
         assert!(!zip_entry_exceeds_limit(MAX_ZIP_ENTRY_BYTES));
         assert!(zip_entry_exceeds_limit(MAX_ZIP_ENTRY_BYTES + 1));
         assert!(zip_entry_exceeds_limit(u64::MAX));
+    }
+
+    /// 进程级环境变量的 RAII 恢复（仅测试进程内串行使用）。
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// M2：`..` / `.` / 空串绝不能原样作为目录名；合法名字（含 `.`）保持不变。
+    #[test]
+    fn sanitize_marketplace_name_rejects_traversal_components() {
+        assert_ne!(sanitize_marketplace_name(".."), "..");
+        assert_eq!(sanitize_marketplace_name(".."), "__");
+        assert_ne!(sanitize_marketplace_name("."), ".");
+        assert_eq!(sanitize_marketplace_name("."), "_");
+        assert_ne!(sanitize_marketplace_name(""), "..");
+        assert_eq!(sanitize_marketplace_name("foo"), "foo");
+        assert_eq!(sanitize_marketplace_name("a.b"), "a.b");
+        assert_eq!(sanitize_marketplace_name("my-market_1"), "my-market_1");
+        assert_eq!(sanitize_marketplace_name("a/b"), "a_b");
+    }
+
+    #[test]
+    fn validate_marketplace_name_blocks_traversal_and_separators() {
+        for bad in ["", ".", "..", "a/b", "a\\b", "foo/../bar"] {
+            assert!(
+                validate_marketplace_name(bad).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        for good in ["foo", "a.b", "my-market_1", DEFAULT_MARKETPLACE_NAME] {
+            assert!(
+                validate_marketplace_name(good).is_ok(),
+                "must accept {good:?}"
+            );
+        }
+    }
+
+    /// M1：纯函数判定 zip-slip —— 含 `..`、绝对路径、盘符/前缀的条目必须拒绝。
+    #[test]
+    fn zip_entry_is_unsafe_rejects_traversal_and_absolute_paths() {
+        assert!(zip_entry_is_unsafe("../../../../tmp/x"));
+        assert!(zip_entry_is_unsafe("a/../../evil.sh"));
+        assert!(zip_entry_is_unsafe(".."));
+        assert!(zip_entry_is_unsafe("../x"));
+        assert!(zip_entry_is_unsafe("a/.."));
+        assert!(zip_entry_is_unsafe("/etc/passwd"));
+        assert!(zip_entry_is_unsafe("\\windows\\system32\\x"));
+        assert!(zip_entry_is_unsafe("C:\\evil.sh"));
+        assert!(zip_entry_is_unsafe("C:/evil.sh"));
+        assert!(zip_entry_is_unsafe(""));
+        assert!(zip_entry_is_unsafe("./"));
+        // 正常条目不受影响
+        assert!(!zip_entry_is_unsafe("a/b.txt"));
+        assert!(!zip_entry_is_unsafe("a/./b.txt"));
+        assert!(!zip_entry_is_unsafe("marketplace.json"));
+        assert!(!zip_entry_is_unsafe("plugins/x/y.json"));
+    }
+
+    /// 用真实 zip 验证：`..` 条目被 `enclosed_name` 拒绝，正常条目可以安全落盘。
+    #[test]
+    fn zip_enclosed_name_rejects_zip_slip_entries() {
+        use std::io::{Cursor, Read, Write};
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default();
+            writer
+                .start_file(
+                    "marketplaces/claude-plugins-official/../../../../tmp/evil.sh",
+                    opts,
+                )
+                .unwrap();
+            writer.write_all(b"pwned").unwrap();
+            writer
+                .start_file("marketplaces/claude-plugins-official/ok.txt", opts)
+                .unwrap();
+            writer.write_all(b"ok").unwrap();
+            writer.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(Cursor::new(buf.into_inner())).unwrap();
+        let mut saw_slip = false;
+        let mut saw_ok = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let rel = name
+                .strip_prefix(GCS_ARC_PREFIX)
+                .expect("entry must carry the seed prefix")
+                .to_string();
+            if rel.ends_with('/') {
+                continue;
+            }
+            if zip_entry_is_unsafe(&rel) {
+                saw_slip = true;
+                assert!(
+                    entry.enclosed_name().is_none(),
+                    "zip crate must also reject {name}"
+                );
+                continue;
+            }
+            let enclosed = entry
+                .enclosed_name()
+                .expect("normal entry must be enclosed");
+            let mut content = String::new();
+            entry.read_to_string(&mut content).unwrap();
+            // enclosed_name 相对整个 archive 根，仍带种子目录前缀。
+            assert!(
+                enclosed.ends_with("ok.txt"),
+                "unexpected enclosed path: {}",
+                enclosed.display()
+            );
+            assert_eq!(content, "ok");
+            saw_ok = true;
+        }
+        assert!(saw_slip, "the traversal entry must be classified as unsafe");
+        assert!(saw_ok, "the normal entry must be extracted");
+    }
+
+    /// M2：`remove_marketplace(project_root, "..")` 必须报错且不能删掉 `.star/extensions`。
+    #[tokio::test]
+    async fn remove_marketplace_rejects_parent_dir_and_preserves_extensions() {
+        let project = tempfile::tempdir().expect("tmp project");
+        let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("marketplace-config-{}", std::process::id()));
+        std::fs::create_dir_all(&config_dir).expect("temp config dir");
+        let _config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+
+        let extensions = project.path().join(".star").join("extensions");
+        std::fs::create_dir_all(extensions.join("marketplaces")).expect("extensions dir");
+        let sentinel = extensions.join("sentinel.txt");
+        std::fs::write(&sentinel, b"keep").expect("sentinel");
+
+        // 让配置里确实存在一个名为 `..` 的条目，确保删除路径会被执行到。
+        save_marketplaces(
+            project.path(),
+            &[PluginMarketplace {
+                name: "..".to_string(),
+                source: "https://example.invalid/repo.git".to_string(),
+                added_at: 0,
+            }],
+        )
+        .await
+        .expect("save marketplaces");
+
+        let err = remove_marketplace(project.path(), "..")
+            .await
+            .expect_err("`..` must be rejected");
+        assert!(
+            err.contains("invalid marketplace name"),
+            "unexpected error: {err}"
+        );
+        assert!(extensions.exists(), ".star/extensions must survive");
+        assert!(sentinel.exists(), "sentinel must survive");
+        assert!(
+            extensions.join("marketplaces").exists(),
+            "marketplaces dir must survive"
+        );
+        // 配置条目没有被提前改写掉（校验发生在保存之前）。
+        let list = load_marketplaces(project.path()).await.expect("load");
+        assert!(list.iter().any(|m| m.name == ".."));
+
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// M2：update_marketplace 对 `..` 同样拒绝，且不删除 `.star/extensions`。
+    #[tokio::test]
+    async fn update_marketplace_rejects_parent_dir_and_preserves_extensions() {
+        let project = tempfile::tempdir().expect("tmp project");
+        let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("marketplace-update-config-{}", std::process::id()));
+        std::fs::create_dir_all(&config_dir).expect("temp config dir");
+        let _config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+
+        let extensions = project.path().join(".star").join("extensions");
+        std::fs::create_dir_all(extensions.join("marketplaces")).expect("extensions dir");
+        let sentinel = extensions.join("sentinel.txt");
+        std::fs::write(&sentinel, b"keep").expect("sentinel");
+
+        save_marketplaces(
+            project.path(),
+            &[PluginMarketplace {
+                name: "..".to_string(),
+                source: "https://example.invalid/repo.git".to_string(),
+                added_at: 0,
+            }],
+        )
+        .await
+        .expect("save marketplaces");
+
+        let err = update_marketplace(project.path(), "..")
+            .await
+            .expect_err("`..` must be rejected");
+        assert!(
+            err.contains("invalid marketplace name"),
+            "unexpected error: {err}"
+        );
+        assert!(extensions.exists(), ".star/extensions must survive");
+        assert!(sentinel.exists(), "sentinel must survive");
+
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 }
