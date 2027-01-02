@@ -481,6 +481,20 @@ pub async fn save_store(project_root: &Path, store: &HookStore) -> Result<(), St
 pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String> {
     let store = load_store(project_root).await?;
     let mut hooks = store.hooks;
+    // 持久化 store（`.star/hooks.json`）是项目级来源，默认拒绝；只有工作区被
+    // 明确信任时才允许执行。未信任时整份 store 跳过并记日志。
+    let store_allowed =
+        crate::core::config::trusted_folders::project_source_allowed(project_root, false, false);
+    if !store_allowed && !hooks.is_empty() {
+        for hook in &hooks {
+            crate::core::config::trusted_folders::log_untrusted_project_source(
+                project_root,
+                ".star/hooks.json",
+                &hook.name,
+            );
+        }
+        hooks.clear();
+    }
     // 持久化 store 里的 hook 一律是非 managed 来源（屏蔽手写信任字段）。
     for hook in &mut hooks {
         hook.source_kind = Some(SettingsSource::Unmanaged);
@@ -488,14 +502,27 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
 
     // 兼容风格的 hooks：写在 settings.json 的 `hooks` 段里。
     // 只读，不进 `store`，所以 `/hooks add|remove` 动不了它们，用户自己维护。
+    // 项目级 settings 文件的信任门控在 settings_hooks 内部完成。
     hooks.extend(super::settings_hooks::load_settings_hooks_with_source(
         project_root,
     ));
 
+    let plugin_allowed = store_allowed;
     for plugin_hook in crate::core::plugins::discover_plugin_hooks(project_root).await? {
         let Some(event) = ManagedHookEvent::parse(&plugin_hook.event) else {
             continue;
         };
+        // 插件 hook 来自 `.star/extensions`（项目级）或 `~/.star/extensions`（用户级）。
+        // 用户级插件不受门控；项目级插件 hook 只有工作区受信才加载。
+        let is_user_level = is_user_plugin_hook(&plugin_hook.working_dir);
+        if !is_user_level && !plugin_allowed {
+            crate::core::config::trusted_folders::log_untrusted_project_source(
+                project_root,
+                "plugin hook",
+                &plugin_hook.name,
+            );
+            continue;
+        }
 
         hooks.push(ManagedHook {
             name: plugin_hook.name,
@@ -523,6 +550,15 @@ pub async fn list_hooks(project_root: &Path) -> Result<Vec<ManagedHook>, String>
         super::policy::resolve_hooks_gate(project_root).map_err(|error| error.diagnostic())?;
     super::policy::apply_hooks_gate(&mut hooks, decision);
     Ok(hooks)
+}
+
+/// 插件 hook 是否来自用户级扩展目录（`~/.star/extensions`，遵循 `STAR_CONFIG_DIR`）。
+/// 用户自己安装的插件不受工作区信任门控；项目 `.star/extensions` 下的插件受控。
+fn is_user_plugin_hook(working_dir: &Path) -> bool {
+    let user_ext = crate::core::config::storage::Storage::global_star_dir().join("extensions");
+    let normalized_dir = crate::core::utils::paths::normalize_path(working_dir);
+    let normalized_user = crate::core::utils::paths::normalize_path(&user_ext);
+    normalized_dir.starts_with(&normalized_user) && normalized_dir != normalized_user
 }
 
 pub async fn has_enabled_hooks_for_events(
@@ -739,5 +775,69 @@ mod tests {
         assert!(matcher_matches(Some("Edit.*"), Some("Edit")));
         assert!(!matcher_matches(Some("Edit.*"), Some("Bash")));
         assert!(!matcher_matches(Some("[unclosed"), Some("Bash")));
+    }
+
+    /// 项目级 `.star/hooks.json` 默认拒绝：未信任工作区时 `list_hooks` 不返回
+    /// 其中的 hook，且不影响用户级（`~/.star/settings.json`）的 hook；工作区
+    /// 被明确信任后项目级 hook 才会返回。
+    #[tokio::test]
+    async fn project_hooks_are_denied_until_the_workspace_is_trusted() {
+        use crate::core::hooks::store::{list_hooks, save_store, HookStore, ManagedHook};
+
+        let temp = tempfile::tempdir().expect("temp project");
+        let project = temp.path().join("project");
+        let isolated = temp.path().join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+        let previous = std::env::var_os("STAR_CONFIG_DIR");
+        std::env::set_var("STAR_CONFIG_DIR", &isolated);
+
+        // 项目级 `.star/hooks.json` 里的 hook（可随仓库提交）。
+        let project_hook: ManagedHook = serde_json::from_value(serde_json::json!({
+            "name": "project-hook", "event": "SessionStart",
+            "command": "echo project", "timeout_secs": 5,
+            "blocking": false, "enabled": true,
+            "created_at": 0, "updated_at": 0
+        }))
+        .unwrap();
+        save_store(
+            &project,
+            &HookStore {
+                hooks: vec![project_hook],
+            },
+        )
+        .await
+        .unwrap();
+
+        // 用户级 settings（隔离目录下）里的 hook：不受工作区信任影响。
+        std::fs::write(
+            isolated.join("settings.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[
+                 {"type":"command","command":"echo user-level"}]}]}}"#,
+        )
+        .unwrap();
+
+        let before = list_hooks(&project).await.unwrap();
+        assert!(
+            before.iter().all(|h| h.name != "project-hook"),
+            "未信任工作区时项目级 hook 必须被拒绝：{before:?}"
+        );
+        assert!(
+            before.iter().any(|h| h.command == "echo user-level"),
+            "用户级 hook 不受工作区信任影响：{before:?}"
+        );
+
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(&project);
+        let after = list_hooks(&project).await.unwrap();
+        assert!(
+            after.iter().any(|h| h.name == "project-hook"),
+            "工作区被信任后项目级 hook 应返回：{after:?}"
+        );
+        crate::core::config::trusted_folders::clear_dir_trusted_for_test(&project);
+
+        match previous {
+            Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+            None => std::env::remove_var("STAR_CONFIG_DIR"),
+        }
     }
 }

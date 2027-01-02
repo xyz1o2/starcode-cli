@@ -4146,6 +4146,8 @@ mod tests {
         fn new() -> Self {
             let guard = crate::core::hooks::policy::HooksEnvGuard::install();
             let root = tempfile::tempdir().unwrap();
+            // 项目级 hooks 默认拒绝：测试夹具显式信任该临时项目目录。
+            crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
             std::fs::create_dir_all(root.path().join(".star")).unwrap();
             let global_dir = tempfile::tempdir().unwrap();
             let managed_path = global_dir.path().join("managed-settings.json");
@@ -8572,6 +8574,8 @@ mod tests {
         tempfile::TempDir,
     ) {
         let temp = tempfile::tempdir().unwrap();
+        // 项目级 hooks 默认拒绝：测试夹具显式信任该临时项目目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(temp.path());
         std::fs::create_dir_all(temp.path().join(".star")).unwrap();
         let config = Arc::new(Config::new(crate::core::config::ConfigParameters {
             target_dir: temp.path().to_path_buf(),
@@ -8597,6 +8601,8 @@ mod tests {
     #[cfg(unix)]
     async fn hook_install_permission_request(root: &std::path::Path, output: Value) {
         use crate::core::hooks::store::{save_store, HookStore, ManagedHook};
+        // 项目级 `.star/hooks.json` 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(root);
         let hook: ManagedHook = serde_json::from_value(json!({
             "name": "gate-test", "event": "PermissionRequest",
             "command": format!("printf '%s' '{}'", output),

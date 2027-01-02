@@ -208,6 +208,8 @@ mod tests {
     /// 每次调用都新建 state + channel：命令只往 `chat_history` 末尾追加一条，
     /// 断言最后一条就是这条命令的输出。
     async fn run_in(cwd: &std::path::Path, cmd: HooksCommand) -> Result<String, String> {
+        // 项目级 `.star/hooks.json` 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(cwd);
         let mut state = ChatState::test_fixture();
         let (agent_tx, _agent_rx) = tokio::sync::mpsc::channel(1);
         execute_hooks_command_in(

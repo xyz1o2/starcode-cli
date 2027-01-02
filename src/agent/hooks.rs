@@ -305,6 +305,8 @@ mod scoped_tests {
 
     async fn fixture() -> (tempfile::TempDir, crate::agent::agent_core::Agent) {
         let directory = tempfile::tempdir().unwrap();
+        // 项目级 `.star/hooks.json` 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
         let mut config = Config::new(ConfigParameters {
             target_dir: directory.path().to_owned(),
             cwd: directory.path().to_owned(),
@@ -672,6 +674,7 @@ mod scoped_tests {
     #[tokio::test]
     async fn scoped_hooks_match_tool_and_share_once_until_child_reset() {
         let directory = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
         let config = Config::new(ConfigParameters {
             target_dir: directory.path().to_owned(),
             cwd: directory.path().to_owned(),
@@ -1037,6 +1040,8 @@ impl SubagentLifecycle {
 #[cfg(all(test, unix))]
 pub(crate) async fn install_subagent_hook_recorder(project_root: &std::path::Path) {
     use crate::core::hooks::store::{save_store, HookStore, ManagedHook, ManagedHookEvent};
+    // 项目级 `.star/hooks.json` 默认拒绝：测试夹具显式信任该临时目录。
+    crate::core::config::trusted_folders::mark_dir_trusted_for_test(project_root);
     let hooks = [ManagedHookEvent::SubagentStart, ManagedHookEvent::SubagentStop]
         .into_iter()
         .map(|event| ManagedHook {
