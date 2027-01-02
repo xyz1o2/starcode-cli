@@ -69,6 +69,96 @@ async fn refresh_runtime_inner(
 const MCP_OUTPUT_MAX_FILES: usize = 100;
 const MCP_OUTPUT_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 
+/// 纯函数：把 MCP result 的 `content` 数组转成 LLM 可读文本；非 text 块以可辨识占位保留。
+///
+/// 规则：
+/// - `type == "text"`：取 `text` 字段原样（向后兼容，不改变 text 块输出）；
+/// - `type == "image"` / `"audio"`：输出 `[<type>: <mimeType> <N> bytes]`，N 为 `data`
+///   字符串长度（base64 字节数），不把整段 base64 塞进文本；
+/// - `type == "resource"`：取 `resource.text`（若有），否则 `[resource: <uri>]`；
+/// - `type == "resource_link"`：`[resource_link: <uri>]`；
+/// - 其它未知类型：`[<type> block]`。
+///
+/// 块之间用 `"\n"` 连接；空数组返回空串。
+fn mcp_content_to_text(content: &[Value]) -> String {
+    content
+        .iter()
+        .filter_map(|item| {
+            let kind = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            match kind {
+                "text" => item
+                    .get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|s| s.to_string()),
+                "image" | "audio" => {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown");
+                    let bytes = item
+                        .get("data")
+                        .and_then(|d| d.as_str())
+                        .map(|d| d.len())
+                        .unwrap_or(0);
+                    Some(format!("[{kind}: {mime} {bytes} bytes]"))
+                }
+                "resource" => {
+                    let resource = item.get("resource");
+                    if let Some(text) = resource
+                        .and_then(|r| r.get("text"))
+                        .and_then(|t| t.as_str())
+                    {
+                        Some(text.to_string())
+                    } else {
+                        let uri = resource
+                            .and_then(|r| r.get("uri"))
+                            .and_then(|u| u.as_str())
+                            .unwrap_or("unknown");
+                        Some(format!("[resource: {uri}]"))
+                    }
+                }
+                "resource_link" => {
+                    let uri = item
+                        .get("uri")
+                        .and_then(|u| u.as_str())
+                        .or_else(|| {
+                            item.get("resource")
+                                .and_then(|r| r.get("uri"))
+                                .and_then(|u| u.as_str())
+                        })
+                        .unwrap_or("unknown");
+                    Some(format!("[resource_link: {uri}]"))
+                }
+                other => Some(format!("[{other} block]")),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 纯函数：把完整 MCP result 转成文本输出。
+///
+/// `content` 为数组时走 [`mcp_content_to_text`]；否则退回整段 `result.to_string()`
+/// （此时 `structuredContent` 已包含在整段序列化中，不重复追加）。
+/// `content` 为数组且存在 `structuredContent` 时，在末尾追加
+/// `[structuredContent]: <紧凑 JSON>`；不改动 `CoreToolResult.data`
+/// （保持既有 `data: None` 约定）。
+fn mcp_result_to_text(result: &Value) -> String {
+    let Some(content) = result.get("content").and_then(|c| c.as_array()) else {
+        return result.to_string();
+    };
+    let mut output = mcp_content_to_text(content);
+    if let Some(structured) = result.get("structuredContent") {
+        if !structured.is_null() {
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!("[structuredContent]: {structured}"));
+        }
+    }
+    output
+}
+
 /// 纯函数：目录当前是否超过配额（需要清理）。
 fn mcp_output_should_prune(
     file_count: usize,
@@ -1128,17 +1218,8 @@ impl ToolInvocation for McpToolInvocation {
             {
                 Ok(result) => {
                     // MCP result is usually { content: [ { type: "text", text: "..." } ], isError: false }
-                    // We need to parse this into a string output
-                    let mut output =
-                        if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
-                            content
-                                .iter()
-                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else {
-                            result.to_string()
-                        };
+                    // 非 text 块（image/audio/resource 等）以占位文本保留，不再静默丢弃。
+                    let mut output = mcp_result_to_text(&result);
 
                     const MCP_INLINE_LIMIT_CHARS: usize = 25 * 1024;
                     const MCP_OUTPUT_SPILL_THRESHOLD: usize = 25 * 1024;
@@ -1303,5 +1384,108 @@ mod mcp_output_prune_tests {
         std::fs::write(dir.join("a.txt"), b"abc").unwrap();
         assert_eq!(prune_mcp_output_dir(&dir, 100, 100).unwrap(), 0);
         assert!(dir.join("a.txt").exists());
+    }
+
+    #[test]
+    fn mcp_content_to_text_keeps_single_text_unchanged() {
+        let content = vec![serde_json::json!({"type": "text", "text": "hello"})];
+        assert_eq!(mcp_content_to_text(&content), "hello");
+    }
+
+    #[test]
+    fn mcp_content_to_text_joins_multiple_text_blocks() {
+        let content = vec![
+            serde_json::json!({"type": "text", "text": "a"}),
+            serde_json::json!({"type": "text", "text": "b"}),
+        ];
+        assert_eq!(mcp_content_to_text(&content), "a\nb");
+    }
+
+    #[test]
+    fn mcp_content_to_text_renders_image_placeholder_without_base64() {
+        let content =
+            vec![serde_json::json!({"type": "image", "mimeType": "image/png", "data": "AAAA"})];
+        let text = mcp_content_to_text(&content);
+        assert!(text.contains("image"), "got: {text}");
+        assert!(text.contains("image/png"), "got: {text}");
+        assert!(text.contains("4 bytes"), "got: {text}");
+        assert!(
+            !text.contains("AAAA"),
+            "base64 payload must not be inlined: {text}"
+        );
+    }
+
+    #[test]
+    fn mcp_content_to_text_renders_audio_placeholder() {
+        let content =
+            vec![serde_json::json!({"type": "audio", "mimeType": "audio/wav", "data": "BBBBBBBB"})];
+        let text = mcp_content_to_text(&content);
+        assert!(text.contains("audio"), "got: {text}");
+        assert!(text.contains("audio/wav"), "got: {text}");
+    }
+
+    #[test]
+    fn mcp_content_to_text_renders_resource_and_resource_link() {
+        let with_text = vec![serde_json::json!({
+            "type": "resource",
+            "resource": {"uri": "file:///x", "text": "body"}
+        })];
+        assert_eq!(mcp_content_to_text(&with_text), "body");
+
+        let no_text = vec![serde_json::json!({
+            "type": "resource",
+            "resource": {"uri": "file:///x"}
+        })];
+        let text = mcp_content_to_text(&no_text);
+        assert!(text.contains("resource"), "got: {text}");
+        assert!(text.contains("file:///x"), "got: {text}");
+
+        let link = vec![serde_json::json!({"type": "resource_link", "uri": "file:///y"})];
+        let text = mcp_content_to_text(&link);
+        assert!(text.contains("resource_link"), "got: {text}");
+        assert!(text.contains("file:///y"), "got: {text}");
+    }
+
+    #[test]
+    fn mcp_content_to_text_keeps_non_text_blocks_beside_text() {
+        let content = vec![
+            serde_json::json!({"type": "text", "text": "x"}),
+            serde_json::json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}),
+        ];
+        let text = mcp_content_to_text(&content);
+        assert!(text.contains("x"), "got: {text}");
+        assert!(text.contains("image"), "got: {text}");
+        assert!(text.contains("image/png"), "got: {text}");
+        assert_eq!(text.lines().count(), 2, "got: {text}");
+    }
+
+    #[test]
+    fn mcp_content_to_text_empty_and_unknown_blocks() {
+        assert_eq!(mcp_content_to_text(&[]), "");
+        let unknown = vec![serde_json::json!({"type": "widget", "value": 1})];
+        assert_eq!(mcp_content_to_text(&unknown), "[widget block]");
+    }
+
+    #[test]
+    fn mcp_result_to_text_appends_structured_content_and_keeps_fallback() {
+        let result = serde_json::json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "structuredContent": {"answer": 42}
+        });
+        let text = mcp_result_to_text(&result);
+        assert!(text.starts_with("ok\n"), "got: {text}");
+        assert!(
+            text.contains("[structuredContent]: {\"answer\":42}"),
+            "got: {text}"
+        );
+
+        // 无 content 数组时退回整段序列化，不再重复追加 structuredContent。
+        let no_content = serde_json::json!({"structuredContent": {"a": 1}});
+        let text = mcp_result_to_text(&no_content);
+        assert!(!text.contains("[structuredContent]"), "got: {text}");
+        assert!(text.contains("\"a\":1"), "got: {text}");
+
+        let plain = serde_json::json!({"content": [{"type": "text", "text": "only"}]});
+        assert_eq!(mcp_result_to_text(&plain), "only");
     }
 }
