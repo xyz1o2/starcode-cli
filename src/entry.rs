@@ -204,6 +204,28 @@ struct ResolvedResumeSession {
     _lease: crate::utils::session_manager::SessionLease,
 }
 
+/// 把早期子命令的结果映射为进程退出码：成功 0，失败 1。
+///
+/// 抽成纯函数是为了让测试能断言「失败必为非 0」而不真的调用 `process::exit`。
+fn early_subcommand_exit_code(result: &Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// 按 `early_subcommand_exit_code` 的判定在失败时退出进程。
+///
+/// `std::process::exit` 不走栈上析构，异步日志队列不会自动落盘，所以退出前
+/// 先 flush。成功路径原样返回，交给调用方继续走正常启动流程。
+fn finish_early_subcommand(result: Result<(), String>) {
+    let code = early_subcommand_exit_code(&result);
+    if code != 0 {
+        crate::utils::logging::flush();
+        std::process::exit(code);
+    }
+}
+
 /// Resolve CLI resume input to the one canonical JSON snapshot that will own the session.
 /// Exact IDs win; only explicit non-auto IDs may use the historical `auto-` fallback.
 /// 处理不需要初始化 Config/StarAgent 的 CLI 子命令。
@@ -213,10 +235,18 @@ async fn run_early_subcommand(
 ) -> Result<bool, Box<dyn std::error::Error>> {
     match command {
         Some(Commands::Mcp { command }) => {
-            match crate::commands::mcp::execute_mcp_command(command).await {
-                Ok(msg) => println!("{}", msg),
-                Err(e) => eprintln!("Error: {}", e),
-            }
+            // 输出通道保持原样（成功走 stdout，错误走 stderr）；只补退出码。
+            let result = match crate::commands::mcp::execute_mcp_command(command).await {
+                Ok(msg) => {
+                    println!("{}", msg);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    Err(e.to_string())
+                }
+            };
+            finish_early_subcommand(result);
             Ok(true)
         }
         Some(Commands::Git { command }) => {
@@ -1900,5 +1930,106 @@ mod headless_hook_tests {
         );
         assert!(ledger.drain_results_since(0).is_empty());
         assert!(!ledger.has_background());
+    }
+}
+
+#[cfg(test)]
+mod early_subcommand_exit_tests {
+    use super::*;
+    use crate::commands::mcp::McpCommand;
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct RestoreCwd(std::path::PathBuf);
+
+    impl Drop for RestoreCwd {
+        fn drop(&mut self) {
+            let _ = crate::core::utils::paths::set_current_dir(&self.0);
+        }
+    }
+
+    /// 隔离配置目录到工作树 target 下，避免读写本机 ~/.star。
+    fn isolated_config_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("entry-{}-{}", tag, std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp config dir");
+        dir
+    }
+
+    #[test]
+    fn early_subcommand_exit_code_is_zero_on_success() {
+        assert_eq!(early_subcommand_exit_code(&Ok(())), 0);
+    }
+
+    #[test]
+    fn early_subcommand_exit_code_is_nonzero_on_failure() {
+        let code = early_subcommand_exit_code(&Err("mcp failed".to_string()));
+        assert_ne!(code, 0);
+        assert_eq!(code, 1);
+    }
+
+    /// MCP 子命令失败必须映射为非 0 退出码；用真实命令执行路径验证。
+    #[tokio::test]
+    async fn failing_mcp_command_maps_to_nonzero_exit_code() {
+        let config_dir = isolated_config_dir("mcp-exit-fail");
+        let _config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+
+        let result = crate::commands::mcp::execute_mcp_command(McpCommand::Add {
+            name: "bad".to_string(),
+            transport: "stdio".to_string(),
+            command: None,
+            args: None,
+            url: None,
+            env: Vec::new(),
+            disabled: false,
+        })
+        .await;
+
+        let err = result.expect_err("stdio without --command must fail");
+        let mapped: Result<(), String> = Err(err.to_string());
+        assert_ne!(early_subcommand_exit_code(&mapped), 0);
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// MCP 子命令成功必须映射为 0 退出码；在空项目目录里 `list` 是成功的。
+    #[tokio::test]
+    async fn succeeding_mcp_command_maps_to_zero_exit_code() {
+        let project = tempfile::tempdir().expect("temp project");
+        let config_dir = isolated_config_dir("mcp-exit-ok");
+        let _restore = RestoreCwd(std::env::current_dir().expect("cwd"));
+        crate::core::utils::paths::set_current_dir(project.path()).expect("enter project");
+        let _config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let _log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+
+        let result = crate::commands::mcp::execute_mcp_command(McpCommand::List).await;
+        let mapped: Result<(), String> = result.map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(early_subcommand_exit_code(&mapped), 0);
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 }
