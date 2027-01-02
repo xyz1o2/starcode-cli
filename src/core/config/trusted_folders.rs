@@ -142,9 +142,143 @@ impl TrustedFolders {
     }
 }
 
+/// 项目级配置（`.star/settings.json`、`.star/hooks.json`、`.star/extensions`、
+/// `.mcp.json`、`.star/mcp.json`）是否允许自动执行其命令。
+///
+/// 默认拒绝：只有用户明确信任该工作区（`TrustedFolders::is_path_trusted(cwd)`
+/// 返回 `Some(true)`），或该来源本身是用户级（`~/.star/settings.json`、
+/// `~/.star/hooks.json`、`~/.star/mcp.json`、`~/.claude.json` 等用户自己的文件）
+/// / 管理级（`STAR_HOOKS_MANAGED_SETTINGS_FILE` 指向的文件）才允许。
+///
+/// 判定本身不写日志：调用方在知道具体被拒绝的条目时调用
+/// [`log_untrusted_project_source`]，才能把 hook 名 / server 名写进日志。
+///
+/// `TrustedFolders::new()` 每次按 `STAR_CONFIG_DIR`/`~/.star` 下的
+/// `trustedFolders.json` 读取；读取失败（不存在、格式坏、锁中毒）一律按未信任处理。
+pub fn project_source_allowed(cwd: &Path, is_user_level: bool, is_managed: bool) -> bool {
+    if is_managed || is_user_level {
+        return true;
+    }
+    #[cfg(test)]
+    if test_trust_contains(cwd) {
+        return true;
+    }
+    TrustedFolders::new()
+        .ok()
+        .and_then(|folders| folders.is_path_trusted(cwd))
+        .unwrap_or(false)
+}
+
+/// 未受信时记录被拒绝的条目；日志只记条目名与来源，不记完整命令。
+pub fn log_untrusted_project_source(cwd: &Path, source: &str, entry: &str) {
+    crate::utils::logging::append_debug_log_line(&format!(
+        "[Trust] 项目级 {source} 条目 `{entry}` 未执行：工作区未受信（cwd={}）",
+        cwd.display()
+    ));
+}
+
+/// 测试专用进程内信任集合：让测试夹具把临时项目目录标为受信，
+/// 不写磁盘、不触碰真实 `~/.star/trustedFolders.json`，也不依赖 `STAR_CONFIG_DIR`。
+/// 生产构建不包含。
+#[cfg(test)]
+fn test_trusted_dirs() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+#[cfg(test)]
+fn test_trust_key(dir: &Path) -> PathBuf {
+    let absolute = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    crate::core::utils::paths::normalize_path(&absolute)
+}
+
+#[cfg(test)]
+fn test_trust_contains(dir: &Path) -> bool {
+    let key = test_trust_key(dir);
+    test_trusted_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|trusted| key.starts_with(trusted))
+}
+
+/// 测试辅助：把指定目录登记为已信任（进程内，不写磁盘）。
+#[cfg(test)]
+pub(crate) fn mark_dir_trusted_for_test(dir: &Path) {
+    test_trusted_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(test_trust_key(dir));
+}
+
+/// 测试辅助：撤销指定目录的测试信任（用于同一测试内验证拒绝→信任→再拒绝）。
+#[cfg(test)]
+pub(crate) fn clear_dir_trusted_for_test(dir: &Path) {
+    test_trusted_dirs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&test_trust_key(dir));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 统一判定：管理级与用户级来源始终放行，不受工作区信任影响。
+    #[test]
+    fn managed_and_user_sources_are_allowed_without_workspace_trust() {
+        let temp = tempfile::tempdir().expect("创建临时目录失败");
+        let isolated = temp.path().join("config");
+        std::fs::create_dir_all(&isolated).unwrap();
+        let previous = std::env::var_os("STAR_CONFIG_DIR");
+        std::env::set_var("STAR_CONFIG_DIR", &isolated);
+
+        assert!(project_source_allowed(temp.path(), false, true));
+        assert!(project_source_allowed(temp.path(), true, false));
+
+        match previous {
+            Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+            None => std::env::remove_var("STAR_CONFIG_DIR"),
+        }
+    }
+
+    /// 项目级来源默认拒绝；只有工作区被明确信任后才放行。
+    #[test]
+    fn project_sources_are_denied_by_default_and_allowed_once_trusted() {
+        let temp = tempfile::tempdir().expect("创建临时目录失败");
+        let project = temp.path().join("project");
+        let isolated = temp.path().join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+        let previous = std::env::var_os("STAR_CONFIG_DIR");
+        std::env::set_var("STAR_CONFIG_DIR", &isolated);
+
+        assert!(
+            !project_source_allowed(&project, false, false),
+            "未设置信任配置时项目级来源必须拒绝"
+        );
+        mark_dir_trusted_for_test(&project);
+        assert!(
+            project_source_allowed(&project, false, false),
+            "工作区被信任后项目级来源应放行"
+        );
+        // 未受信的兄弟目录仍然拒绝
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(!project_source_allowed(&sibling, false, false));
+
+        match previous {
+            Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+            None => std::env::remove_var("STAR_CONFIG_DIR"),
+        }
+    }
 
     #[test]
     fn persisted_roots_and_lookup_paths_share_a_normalized_identity() {

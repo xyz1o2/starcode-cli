@@ -2919,6 +2919,7 @@ mod tests {
     async fn subagent_stop_hook_restarts_child_once_without_leaking_to_parent() {
         use crate::core::hooks::store::{save_store, HookStore};
         let root = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
         let hooks = [
             ("SubagentStart", r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"child-start-only"}}'"#),
             ("SubagentStop", r#"printf '%s\n' "$STAR_HOOK_STOP_HOOK_ACTIVE" >> active.log; printf 'child-recheck' >&2; exit 2"#),

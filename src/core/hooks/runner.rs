@@ -1210,6 +1210,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("star-hook-cid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
+        // 项目级 hooks 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(&dir);
         let out = dir.join("captured.txt");
 
         // 脚本把关键环境变量写进文件。

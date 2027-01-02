@@ -129,6 +129,15 @@ pub async fn discover_plugin_lifecycle_commands(
             continue;
         }
 
+        // 项目级插件（`.star/extensions`）的 lifecycle 命令默认拒绝：只有工作区
+        // 被明确信任时才执行。用户级插件（`~/.star/extensions`）不受影响。
+        let is_user_level = plugin.entry.scope == super::types::SCOPE_USER;
+        let allowed = crate::core::config::trusted_folders::project_source_allowed(
+            project_root,
+            is_user_level,
+            false,
+        );
+
         let Some(runtime_manifest) = plugin.runtime_manifest.as_ref() else {
             continue;
         };
@@ -136,6 +145,17 @@ pub async fn discover_plugin_lifecycle_commands(
         for (index, spec) in runtime_manifest.lifecycle.specs(stage).iter().enumerate() {
             let spec = spec.command_spec();
             if spec.enabled == Some(false) || spec.command.trim().is_empty() {
+                continue;
+            }
+            if !allowed {
+                crate::core::config::trusted_folders::log_untrusted_project_source(
+                    project_root,
+                    "plugin lifecycle",
+                    &spec
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("plugin:{}", plugin.entry.name)),
+                );
                 continue;
             }
 
@@ -273,5 +293,76 @@ async fn run_one_plugin_lifecycle_command(
                 command.timeout_secs
             )),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::plugins::{PluginEntry, PluginManifest};
+
+    /// 项目级插件（`.star/extensions`）的 lifecycle.Init 默认拒绝：未信任工作区时
+    /// `discover_plugin_lifecycle_commands` 返回空；信任后才返回该命令。
+    #[tokio::test]
+    async fn project_lifecycle_commands_are_denied_until_the_workspace_is_trusted() {
+        let temp = tempfile::tempdir().expect("temp project");
+        let project = temp.path().join("project");
+        let isolated = temp.path().join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+        let previous = std::env::var_os("STAR_CONFIG_DIR");
+        std::env::set_var("STAR_CONFIG_DIR", &isolated);
+
+        // 项目级插件：`.star/extensions/<name>/` + `star-extension.json` 清单。
+        let extensions = project.join(".star/extensions");
+        let plugin_root = extensions.join("fixture-plugin");
+        std::fs::create_dir_all(plugin_root.join(".star-plugin")).unwrap();
+        std::fs::write(
+            plugin_root.join(".star-plugin/plugin.json"),
+            serde_json::json!({
+                "name": "fixture-plugin",
+                "lifecycle": { "Init": [{ "command": "echo project-init" }] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            extensions.join("star-extension.json"),
+            serde_json::to_string(&PluginManifest {
+                plugins: vec![PluginEntry {
+                    name: "fixture-plugin".into(),
+                    source: "fixture".into(),
+                    install_type: "local".into(),
+                    installed_at: 0,
+                    enabled: true,
+                    scope: crate::core::plugins::SCOPE_PROJECT.into(),
+                }],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let before = discover_plugin_lifecycle_commands(&project, PluginLifecycleStage::Init)
+            .await
+            .unwrap();
+        assert!(
+            before.is_empty(),
+            "未信任工作区时项目级 lifecycle 命令必须被拒绝：{before:?}"
+        );
+
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(&project);
+        let after = discover_plugin_lifecycle_commands(&project, PluginLifecycleStage::Init)
+            .await
+            .unwrap();
+        assert!(
+            after.iter().any(|c| c.command == "echo project-init"),
+            "工作区被信任后应返回 lifecycle 命令：{after:?}"
+        );
+        crate::core::config::trusted_folders::clear_dir_trusted_for_test(&project);
+
+        match previous {
+            Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+            None => std::env::remove_var("STAR_CONFIG_DIR"),
+        }
     }
 }

@@ -30,23 +30,46 @@ use super::store::{ManagedHook, ManagedHookEvent};
 /// 外部工具对 `command` 类 hook 的默认超时（秒）。`runner.rs` 另有 1000ms 下限。
 const DEFAULT_COMMAND_HOOK_TIMEOUT_SECS: u64 = 600;
 
-/// 参与读取的 settings 文件，从低优先级到高优先级。
+/// 单个 settings 文件的来源层级：决定它是否受工作区信任门控。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsFileScope {
+    /// 用户级：`~/.star/settings.json`（遵循 `STAR_CONFIG_DIR`），始终允许。
+    User,
+    /// 项目级：`.star/settings.json` / `.star/settings.local.json`，
+    /// 仅在工作区被 `TrustedFolders` 明确信任时才允许执行其 hooks。
+    Project,
+    /// 管理级：`STAR_HOOKS_MANAGED_SETTINGS_FILE` 指向的文件，始终允许。
+    Managed,
+}
+
+/// 参与读取的 settings 文件及其来源层级，从低优先级到高优先级。
 ///
 /// 与 `PermissionRuleSet::candidate_files_with_trust` 的列表保持一致 —— 全局
 /// `~/.star/settings.json` 管权限，hooks 不该走另一套，所以这里刻意复制而不是
 /// 复用：两边的取舍不同（那边要 trust 分级，这边只要顺序）。
-pub(crate) fn settings_files(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn settings_files_with_scope(cwd: &Path) -> Vec<(PathBuf, SettingsFileScope)> {
     use crate::core::config::storage::Storage;
     let mut files = Vec::new();
     // 全局层：与 PermissionRuleSet 读同一个路径常量，两边不会各写一遍字符串。
-    files.push(Storage::global_settings_path());
+    files.push((Storage::global_settings_path(), SettingsFileScope::User));
     let star_dir = Storage::new(cwd.to_path_buf()).star_dir();
-    files.push(star_dir.join("settings.json"));
-    files.push(star_dir.join("settings.local.json"));
+    files.push((star_dir.join("settings.json"), SettingsFileScope::Project));
+    files.push((
+        star_dir.join("settings.local.json"),
+        SettingsFileScope::Project,
+    ));
     if let Some(managed) = managed_settings_path() {
-        files.push(managed);
+        files.push((managed, SettingsFileScope::Managed));
     }
     files
+}
+
+/// 参与读取的 settings 文件，从低优先级到高优先级。
+pub(crate) fn settings_files(cwd: &Path) -> Vec<PathBuf> {
+    settings_files_with_scope(cwd)
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect()
 }
 
 /// 显式 managed 设置文件（最高优先级，仅此文件里的 hook 属于 managed 来源）。
@@ -254,10 +277,28 @@ pub fn load_settings_hooks(cwd: &Path) -> Vec<ManagedHook> {
 }
 
 /// 与 `load_settings_hooks` 相同，但按设置文件记录 `source_kind` 供策略门控判定。
+///
+/// 项目级来源（`.star/settings.json`、`.star/settings.local.json`）的 hook
+/// 只有在工作区被信任（`project_source_allowed`）时才会加载；未信任时跳过并记日志。
+/// 用户级（`~/.star/settings.json`）与管理级文件不受影响。
 pub(crate) fn load_settings_hooks_with_source(cwd: &Path) -> Vec<ManagedHook> {
     let mut out: Vec<ManagedHook> = Vec::new();
-    for path in settings_files(cwd) {
+    for (path, scope) in settings_files_with_scope(cwd) {
+        let is_project = scope == SettingsFileScope::Project;
+        let allowed = crate::core::config::trusted_folders::project_source_allowed(
+            cwd,
+            scope == SettingsFileScope::User,
+            scope == SettingsFileScope::Managed,
+        );
         for hook in parse_settings_file(&path) {
+            if is_project && !allowed {
+                crate::core::config::trusted_folders::log_untrusted_project_source(
+                    cwd,
+                    "settings hook",
+                    &hook.name,
+                );
+                continue;
+            }
             if let Some(existing) = out.iter_mut().find(|existing| {
                 existing.event == hook.event
                     && existing.command == hook.command
@@ -332,6 +373,8 @@ mod tests {
         let star = dir.join(".star");
         std::fs::create_dir_all(&star).unwrap();
         std::fs::write(star.join("settings.json"), body).unwrap();
+        // 项目级 settings 的 hooks 默认拒绝；测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(dir);
     }
 
     #[test]

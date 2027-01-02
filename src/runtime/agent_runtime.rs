@@ -271,6 +271,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_preflight_drains_stop_results_before_next_request() {
         let directory = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
         let mut config = Config::new(ConfigParameters {
             target_dir: directory.path().to_owned(),
             cwd: directory.path().to_owned(),

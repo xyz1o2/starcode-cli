@@ -495,6 +495,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_hooks_once_is_shared_across_turns_but_not_sessions() {
         let directory = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
         let events = [
             ManagedHookEvent::SessionStart,
             ManagedHookEvent::SessionEnd,
@@ -569,6 +570,7 @@ mod tests {
     async fn session_end_cancels_background_hooks_even_without_project_root() {
         for with_root in [false, true] {
             let directory = tempfile::tempdir().unwrap();
+            crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
             let hook = serde_json::from_value::<ManagedHook>(serde_json::json!({
                 "name": "session-background", "event": "SessionStart", "command": "sh",
                 "args": ["-c", "sleep 30 & printf '%s' \"$!\" > child.pid; wait"],
@@ -637,6 +639,7 @@ mod tests {
             r#"printf '%s' '{"decision":"block","reason":"denied"}'"#,
         ] {
             let directory = tempfile::tempdir().unwrap();
+            crate::core::config::trusted_folders::mark_dir_trusted_for_test(directory.path());
             let hook = serde_json::from_value::<ManagedHook>(serde_json::json!({
                 "name": "preflight-policy", "event": "UserPromptSubmit",
                 "command": command, "timeout_secs": 5, "blocking": false,

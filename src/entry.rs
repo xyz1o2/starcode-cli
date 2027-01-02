@@ -1682,6 +1682,8 @@ mod headless_hook_tests {
     use crate::core::hooks::store::{save_store, HookStore, ManagedHook, ManagedHookEvent};
 
     async fn install_lifecycle_hooks(root: &std::path::Path, blocked: bool) {
+        // 项目级 `.star/hooks.json` 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(root);
         let mut hooks: Vec<ManagedHook> = [
             ManagedHookEvent::SessionStart,
             ManagedHookEvent::UserPromptSubmit,

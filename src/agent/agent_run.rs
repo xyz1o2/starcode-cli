@@ -1144,6 +1144,8 @@ mod tests {
         std::sync::Arc<crate::core::confirmation_bus::MessageBus>,
     ) {
         let dir = tempfile::tempdir().unwrap();
+        // 项目级 hooks 默认拒绝：测试夹具显式信任该临时目录。
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(dir.path());
         let root = dir.path().join(".claude/skills/manual-only");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("SKILL.md"), definition).unwrap();

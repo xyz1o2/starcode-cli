@@ -1519,6 +1519,7 @@ mod tests {
         ] {
             for first in ["Edit", "Bash"] {
                 let root = tempfile::tempdir().unwrap();
+                crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
                 let (mut agent, _, log) =
                     verification_fixture(root.path(), "http://127.0.0.1:1/v1".into(), status).await;
                 let hook: ManagedHook = serde_json::from_value(serde_json::json!({

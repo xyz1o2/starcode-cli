@@ -1127,6 +1127,7 @@ mod tests {
 
         crate::core::i18n::reset_for_tests();
         let root = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
         let mut agent = StarAgent::new_for_runtime_settings_test().await;
         let inner: &mut crate::agent::Agent = &mut agent;
         inner.client = inner
@@ -1146,6 +1147,7 @@ mod tests {
                 "enabled": true, "created_at": 0, "updated_at": 0
             }))
             .unwrap();
+            crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
             save_store(root.path(), &HookStore { hooks: vec![hook] })
                 .await
                 .unwrap();
@@ -1185,6 +1187,7 @@ mod tests {
 
         crate::core::i18n::reset_for_tests();
         let root = tempfile::tempdir().unwrap();
+        crate::core::config::trusted_folders::mark_dir_trusted_for_test(root.path());
         let mut agent = StarAgent::new_for_runtime_settings_test().await;
         let inner: &mut crate::agent::Agent = &mut agent;
         inner.client =
