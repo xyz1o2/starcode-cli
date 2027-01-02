@@ -175,31 +175,31 @@ impl BaseDeclarativeTool for GitInsightTool {
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "Optional file path to filter log, diff, or blame. Required for 'add'."
+                    "description": "Optional file path to filter log, diff, or blame. Required for 'add'. Must not start with '-'."
                 },
                 "branch": {
                     "type": "string",
-                    "description": "Optional branch or commit reference"
+                    "description": "Optional branch or commit reference. Must not start with '-'."
                 },
                 "author": {
                     "type": "string",
-                    "description": "Optional author filter for log"
+                    "description": "Optional author filter for log. Must not start with '-'."
                 },
                 "since": {
                     "type": "string",
-                    "description": "Optional time filter for log (e.g. '2 weeks ago')"
+                    "description": "Optional time filter for log (e.g. '2 weeks ago'). Must not start with '-'."
                 },
                 "message": {
                     "type": "string",
-                    "description": "Commit message (required for 'commit' command)"
+                    "description": "Commit message (required for 'commit' command). Must not start with '-'."
                 },
                 "title": {
                     "type": "string",
-                    "description": "PR title (required for 'pr_create')"
+                    "description": "PR title (required for 'pr_create'). Must not start with '-'."
                 },
                 "body": {
                     "type": "string",
-                    "description": "PR body (required for 'pr_create')"
+                    "description": "PR body (required for 'pr_create'). Must not start with '-'."
                 }
             },
             "required": ["command"]
@@ -226,6 +226,58 @@ fn repository_command(program: &str, working_dir: &Path) -> Command {
     command.into_std()
 }
 
+/// 模型提供的自由文本参数不得以 `-` 开头，避免被 git/gh 当成选项解析
+/// （例如 `branch="--output=..."`、`branch="--hard"`、`branch="--force"`）。
+fn reject_leading_dash(name: &str, value: Option<&str>) -> Result<(), String> {
+    if let Some(v) = value {
+        if v.starts_with('-') {
+            return Err(format!("{name} must not start with '-'"));
+        }
+    }
+    Ok(())
+}
+
+/// 在 `execute_git_command` 入口统一校验全部来自模型的 `Option<&str>` 参数，
+/// 避免某个子命令分支漏掉校验。
+fn validate_model_args(
+    file_path: Option<&str>,
+    branch: Option<&str>,
+    author: Option<&str>,
+    since: Option<&str>,
+    message: Option<&str>,
+    title: Option<&str>,
+    body: Option<&str>,
+) -> Result<(), String> {
+    reject_leading_dash("file_path", file_path)?;
+    reject_leading_dash("branch", branch)?;
+    reject_leading_dash("author", author)?;
+    reject_leading_dash("since", since)?;
+    reject_leading_dash("message", message)?;
+    reject_leading_dash("title", title)?;
+    reject_leading_dash("body", body)?;
+    Ok(())
+}
+
+/// 校验 `reset` 的 `branch` 必须是可解析为提交的 ref（`HEAD`、`HEAD~1`、
+/// commit hash、分支名、`origin/main` 等），拒绝 `--hard` 之类的选项串。
+/// `--end-of-options` 让 `--hard^{commit}` 也被当作普通字符串并解析失败。
+async fn ensure_reset_ref_is_commit(
+    working_dir: &Path,
+    reference: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output = repository_command("git", working_dir)
+        .arg("rev-parse")
+        .arg("--verify")
+        .arg("--quiet")
+        .arg("--end-of-options")
+        .arg(format!("{reference}^{{commit}}"))
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("reset branch must resolve to a commit: '{reference}'").into());
+    }
+    Ok(())
+}
+
 async fn execute_git_command(
     working_dir: &Path,
     command: &str,
@@ -238,6 +290,8 @@ async fn execute_git_command(
     title: Option<&str>,
     body: Option<&str>,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    validate_model_args(file_path, branch, author, since, message, title, body)?;
+
     if command == "pr_create" {
         let title = title.ok_or("Title is required for pr_create")?;
         let body = body.ok_or("Body is required for pr_create")?;
@@ -251,8 +305,8 @@ async fn execute_git_command(
         cmd.arg(body);
 
         if let Some(b) = branch {
-            cmd.arg("--head");
-            cmd.arg(b);
+            // 用 `=` 绑定取值，避免 `--head` 把后续以 `-` 开头的字符串当选项。
+            cmd.arg(format!("--head={}", b));
         }
 
         let output = cmd.output()?;
@@ -270,6 +324,7 @@ async fn execute_git_command(
         "add" => {
             let path = file_path.ok_or("File path is required for add")?;
             cmd.arg("add");
+            cmd.arg("--");
             cmd.arg(path);
         }
         "commit" => {
@@ -281,6 +336,8 @@ async fn execute_git_command(
         "push" => {
             cmd.arg("push");
             if let Some(b) = branch {
+                // `--end-of-options` 之后的 `origin` 与 refspec 都按位置参数解析。
+                cmd.arg("--end-of-options");
                 cmd.arg("origin");
                 cmd.arg(b);
             }
@@ -288,6 +345,7 @@ async fn execute_git_command(
         "pull" => {
             cmd.arg("pull");
             if let Some(b) = branch {
+                cmd.arg("--end-of-options");
                 cmd.arg("origin");
                 cmd.arg(b);
             }
@@ -295,9 +353,12 @@ async fn execute_git_command(
         "checkout" => {
             cmd.arg("checkout");
             if let Some(b) = branch {
+                // 分支/提交引用必须用 `--end-of-options`；`--` 会把引用当路径。
+                cmd.arg("--end-of-options");
                 cmd.arg(b);
             } else if let Some(path) = file_path {
                 // Checkout file (restore)
+                cmd.arg("--");
                 cmd.arg(path);
             } else {
                 return Err("Branch or file path is required for checkout".into());
@@ -314,6 +375,7 @@ async fn execute_git_command(
                         // Default behavior for `git branch <name>` is create
                     }
                 }
+                cmd.arg("--end-of-options");
                 cmd.arg(b);
             } else {
                 // List branches
@@ -323,6 +385,7 @@ async fn execute_git_command(
         "merge" => {
             cmd.arg("merge");
             if let Some(b) = branch {
+                cmd.arg("--end-of-options");
                 cmd.arg(b);
             } else {
                 return Err("Branch name is required for merge".into());
@@ -330,13 +393,31 @@ async fn execute_git_command(
         }
         "reset" => {
             cmd.arg("reset");
-            if let Some(b) = branch {
-                // Soft reset to a commit/branch
-                cmd.arg(b);
-            }
-            // If file_path provided, reset that file
-            if let Some(path) = file_path {
-                cmd.arg(path);
+            // reset 只允许 --soft 语义：branch 必须解析为提交，且不允许
+            // --hard/--mixed/--keep/--merge 之类的选项串。
+            match (branch, file_path) {
+                (Some(b), None) => {
+                    ensure_reset_ref_is_commit(working_dir, b).await?;
+                    cmd.arg("--soft");
+                    cmd.arg("--end-of-options");
+                    cmd.arg(b);
+                }
+                (Some(b), Some(path)) => {
+                    ensure_reset_ref_is_commit(working_dir, b).await?;
+                    // 带路径的 reset 只更新索引，不移动 HEAD。
+                    cmd.arg("--end-of-options");
+                    cmd.arg(b);
+                    cmd.arg("--");
+                    cmd.arg(path);
+                }
+                (None, Some(path)) => {
+                    // 只给文件路径时等价于 `git reset -- <path>`。
+                    cmd.arg("--");
+                    cmd.arg(path);
+                }
+                (None, None) => {
+                    // 保持原有行为：不带参数的 reset。
+                }
             }
         }
         "log" => {
@@ -348,16 +429,18 @@ async fn execute_git_command(
             }
             cmd.arg("--pretty=format:Commit: %h%nAuthor: %an%nDate: %ad%nSummary: %s%n");
 
-            if let Some(b) = branch {
-                cmd.arg(b);
-            }
-
+            // 选项必须排在 `--end-of-options` 之前，否则会被当作位置参数。
             if let Some(a) = author {
                 cmd.arg(format!("--author={}", a));
             }
 
             if let Some(s) = since {
                 cmd.arg(format!("--since={}", s));
+            }
+
+            if let Some(b) = branch {
+                cmd.arg("--end-of-options");
+                cmd.arg(b);
             }
 
             if let Some(path) = file_path {
@@ -368,6 +451,7 @@ async fn execute_git_command(
         "diff" => {
             cmd.arg("diff");
             if let Some(b) = branch {
+                cmd.arg("--end-of-options");
                 cmd.arg(b);
             }
             if let Some(path) = file_path {
@@ -382,6 +466,7 @@ async fn execute_git_command(
         "blame" => {
             cmd.arg("blame");
             if let Some(path) = file_path {
+                cmd.arg("--");
                 cmd.arg(path);
             } else {
                 return Err("File path is required for blame".into());
@@ -435,10 +520,12 @@ async fn execute_git_command(
 
             // 1. Get all commit hashes that touched this file
             let mut hash_cmd = repository_command("git", working_dir);
-            hash_cmd.arg("log").arg("--format=%H").arg(target_path);
+            hash_cmd.arg("log").arg("--format=%H");
             if let Some(s) = since {
+                // 选项必须排在路径分隔符之前。
                 hash_cmd.arg(format!("--since={}", s));
             }
+            hash_cmd.arg("--").arg(target_path);
 
             let hash_output = hash_cmd.output()?;
             if !hash_output.status.success() {
@@ -682,6 +769,434 @@ mod tests {
                     "{program} must remove inherited {key}"
                 );
             }
+        }
+    }
+
+    /// 进程级环境变量的 RAII 恢复，保证 panic 时也不会污染后续测试。
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// 隔离配置目录与日志：返回的 guard 需持有到测试结束。
+    fn isolate_test_env(test_name: &str) -> (EnvGuard, EnvGuard, PathBuf) {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!(
+                "git-insight-{}-{}-{}",
+                test_name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+        std::fs::create_dir_all(&config_dir).expect("create temp config dir");
+        let config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let log_guard = EnvGuard::set("STAR_LOG_ENABLED", Some(std::ffi::OsStr::new("0")));
+        (config_guard, log_guard, config_dir)
+    }
+
+    /// 创建带两个提交的临时 git 仓库：`file.txt` 与 `sub dir/文件.txt`。
+    fn fixture_repo_with_two_commits() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("create fixture repository");
+        git(repo.path(), &["init"]);
+        git(repo.path(), &["config", "user.email", "test@example.com"]);
+        git(repo.path(), &["config", "user.name", "Test"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        let hooks = repo.path().join("empty-hooks");
+        std::fs::create_dir(&hooks).expect("create empty hook directory");
+        let hooks_path = hooks.to_str().expect("hooks path is UTF-8");
+        git(repo.path(), &["config", "core.hooksPath", hooks_path]);
+
+        std::fs::create_dir_all(repo.path().join("sub dir")).expect("create sub dir");
+        std::fs::write(repo.path().join("file.txt"), "hello\n").expect("write file.txt");
+        std::fs::write(repo.path().join("sub dir/文件.txt"), "你好\n").expect("write 文件.txt");
+        git(repo.path(), &["add", "--", "file.txt", "sub dir/文件.txt"]);
+        git(repo.path(), &["commit", "-m", "initial commit"]);
+
+        std::fs::write(repo.path().join("file.txt"), "hello again\n").expect("modify file.txt");
+        git(repo.path(), &["add", "--", "file.txt"]);
+        git(repo.path(), &["commit", "-m", "second commit"]);
+        repo
+    }
+
+    #[tokio::test]
+    async fn log_branch_with_dash_is_rejected_and_does_not_write_output_file() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("log-dash");
+        let repo = fixture_repo_with_two_commits();
+        let out_path = repo.path().join("out.txt");
+        let branch_arg = format!("--output={}", out_path.display());
+
+        let err = execute_git_command(
+            repo.path(),
+            "log",
+            Some(1),
+            None,
+            Some(&branch_arg),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("dash-prefixed branch must be rejected");
+        let message = err.to_string();
+        assert!(message.contains("branch"), "{message}");
+        assert!(message.contains('-'), "{message}");
+        assert!(
+            !out_path.exists(),
+            "git log --output must not create the file"
+        );
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[tokio::test]
+    async fn dash_prefixed_branch_is_rejected_for_all_commands() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("dash-all");
+        let repo = fixture_repo_with_two_commits();
+        let head_before = git(repo.path(), &["rev-parse", "HEAD"]);
+        let status_before = git(repo.path(), &["status", "--porcelain"]);
+
+        let cases = [
+            ("reset", "--hard"),
+            ("reset", "--mixed"),
+            ("reset", "--keep"),
+            ("push", "--force"),
+            ("pull", "--rebase"),
+            ("checkout", "--force"),
+            ("merge", "--abort"),
+            ("branch", "--delete"),
+            ("diff", "--output=x"),
+            ("log", "--output=x"),
+            ("blame", "--help"),
+            ("add", "--dry-run"),
+            ("commit", "--no-verify"),
+            ("status", "--ignored"),
+        ];
+        for (command, branch) in cases {
+            let result = execute_git_command(
+                repo.path(),
+                command,
+                None,
+                None,
+                Some(branch),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{command} with branch '{branch}' must be rejected"));
+            let message = err.to_string();
+            assert!(
+                message.contains("branch") && message.contains('-'),
+                "{command} error must name branch and '-' restriction: {message}"
+            );
+        }
+
+        assert_eq!(
+            git(repo.path(), &["rev-parse", "HEAD"]),
+            head_before,
+            "rejected commands must not move HEAD"
+        );
+        assert_eq!(
+            git(repo.path(), &["status", "--porcelain"]),
+            status_before,
+            "rejected commands must not change the worktree"
+        );
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[tokio::test]
+    async fn reset_branch_must_resolve_to_a_commit() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("reset-ref");
+        let repo = fixture_repo_with_two_commits();
+        let head_before = git(repo.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        // 非提交引用（不存在的分支）会被 rev-parse 拒绝，避免 `reset` 静默成功。
+        let err = execute_git_command(
+            repo.path(),
+            "reset",
+            None,
+            None,
+            Some("no-such-ref"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("unresolvable reset branch must be rejected");
+        assert!(
+            err.to_string()
+                .contains("reset branch must resolve to a commit"),
+            "{err}"
+        );
+        assert_eq!(
+            git(repo.path(), &["rev-parse", "HEAD"]).trim(),
+            head_before,
+            "rejected reset must not move HEAD"
+        );
+
+        // 正例：合法 ref 与 ref 表达式仍可用。
+        for reference in ["HEAD", "HEAD~1"] {
+            execute_git_command(
+                repo.path(),
+                "reset",
+                None,
+                None,
+                Some(reference),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("reset with branch '{reference}' failed: {e}"));
+            // 恢复工作树到初始 HEAD，避免影响后续断言。
+            git(repo.path(), &["reset", "--hard", &head_before]);
+        }
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[tokio::test]
+    async fn log_accepts_head_and_head_tilde_revision() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("log-positive");
+        let repo = fixture_repo_with_two_commits();
+
+        for branch in ["HEAD", "HEAD~1"] {
+            let output = execute_git_command(
+                repo.path(),
+                "log",
+                Some(5),
+                None,
+                Some(branch),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("log with branch '{branch}' failed: {e}"));
+            assert!(
+                !output.is_empty(),
+                "log output for '{branch}' must be non-empty"
+            );
+            assert!(output.contains("Commit:"), "{output}");
+        }
+
+        // author / since 的合法值仍可用（选项排在 --end-of-options 之前）。
+        let output = execute_git_command(
+            repo.path(),
+            "log",
+            Some(5),
+            None,
+            Some("HEAD"),
+            Some("Test"),
+            Some("2 weeks ago"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("log with author/since must succeed");
+        assert!(output.contains("second commit"), "{output}");
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[tokio::test]
+    async fn dash_prefixed_file_path_author_since_and_message_are_rejected() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("dash-fields");
+        let repo = fixture_repo_with_two_commits();
+
+        let err = execute_git_command(
+            repo.path(),
+            "log",
+            Some(1),
+            None,
+            Some("HEAD"),
+            Some("--author=evil"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("dash-prefixed author must be rejected");
+        assert!(err.to_string().contains("author"), "{err}");
+
+        let err = execute_git_command(
+            repo.path(),
+            "log",
+            Some(1),
+            None,
+            Some("HEAD"),
+            None,
+            Some("--since=x"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("dash-prefixed since must be rejected");
+        assert!(err.to_string().contains("since"), "{err}");
+
+        let err = execute_git_command(
+            repo.path(),
+            "add",
+            None,
+            Some("--dry-run"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("dash-prefixed file_path must be rejected");
+        assert!(err.to_string().contains("file_path"), "{err}");
+
+        let err = execute_git_command(
+            repo.path(),
+            "commit",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("--amend"),
+            None,
+            None,
+        )
+        .await
+        .expect_err("dash-prefixed message must be rejected");
+        assert!(err.to_string().contains("message"), "{err}");
+
+        let err = execute_git_command(
+            repo.path(),
+            "pr_create",
+            None,
+            None,
+            Some("--base=x"),
+            None,
+            None,
+            None,
+            Some("t"),
+            Some("b"),
+        )
+        .await
+        .expect_err("dash-prefixed pr head must be rejected");
+        assert!(err.to_string().contains("branch"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[tokio::test]
+    async fn add_and_utf8_file_path_are_accepted() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("utf8-path");
+        let repo = fixture_repo_with_two_commits();
+        std::fs::write(repo.path().join("sub dir/文件.txt"), "更新\n").expect("modify 文件.txt");
+
+        execute_git_command(
+            repo.path(),
+            "add",
+            None,
+            Some("sub dir/文件.txt"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("add with UTF-8 path containing spaces must succeed");
+
+        let staged = git(repo.path(), &["diff", "--cached", "--name-only"]);
+        // git 默认对非 ASCII 路径做八进制转义；用 -c core.quotepath=false 校验真实路径。
+        let staged_unescaped = git(
+            repo.path(),
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--cached",
+                "--name-only",
+            ],
+        );
+        assert!(
+            staged_unescaped.contains("sub dir/文件.txt"),
+            "UTF-8 path must be staged, got: {staged} / {staged_unescaped}"
+        );
+
+        // 正例：log 带合法 file_path 仍能过滤。
+        let log = execute_git_command(
+            repo.path(),
+            "log",
+            Some(5),
+            Some("file.txt"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("log with file_path must succeed");
+        assert!(log.contains("second commit"), "{log}");
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    #[test]
+    fn parameter_schema_notes_dash_restriction() {
+        let schema = GitInsightTool::new().parameter_schema();
+        for field in [
+            "file_path",
+            "branch",
+            "author",
+            "since",
+            "message",
+            "title",
+            "body",
+        ] {
+            let description = schema["properties"][field]["description"]
+                .as_str()
+                .expect("field description");
+            assert!(
+                description.contains("Must not start with '-'"),
+                "{field}: {description}"
+            );
         }
     }
 }
