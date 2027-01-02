@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use tokio::io::AsyncReadExt;
 
 mod types;
 pub(crate) use types::*;
@@ -653,6 +654,169 @@ pub async fn install_plugin_local(
     .await
 }
 
+/// 安装/更新插件时 git 子进程的默认超时（秒）。
+///
+/// 与 `marketplace.rs` 的 `git clone` 超时保持一致；网络不通或远端要求认证时，
+/// 没有超时的 `git` 会一直挂住，而设置 `GIT_TERMINAL_PROMPT=0` 后它会改为报错。
+const GIT_COMMAND_TIMEOUT_SECS: u64 = 180;
+
+/// git 子进程输出（stdout/stderr 各自）的读取上限，防止 `output()` 无界收集。
+const MAX_GIT_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// 子进程输出被截断时追加到文本末尾的标记（git 输出与插件工具输出共用）。
+fn output_truncated_marker(limit: usize) -> String {
+    format!("…[output truncated at {limit} bytes]")
+}
+
+/// 有界读取 `AsyncRead` 的全部剩余字节，返回 `(bytes, truncated)`。
+///
+/// 最多保存 `limit` 字节；是否还有更多字节用「再多读 1 字节」判定，不依赖读取次数。
+/// 读满上限后剩余输出**继续排空但丢弃**到 EOF：子进程若持续写管道，
+/// 留着不读会让它阻塞在 write 上（直到超时被杀）才收尾。
+async fn read_all_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let read = {
+        let mut limited = reader.take(limit as u64);
+        limited.read_to_end(&mut buf).await
+    };
+    if read.is_err() {
+        return (buf, false);
+    }
+    let mut probe = [0u8; 1];
+    let truncated = match reader.read(&mut probe).await {
+        Ok(0) => false,
+        Ok(_) => true,
+        // 读失败时无法确认是否还有剩余输出，按截断处理更保守。
+        Err(_) => true,
+    };
+    if truncated {
+        let mut sink = [0u8; 8192];
+        while let Ok(read) = reader.read(&mut sink).await {
+            if read == 0 {
+                break;
+            }
+        }
+    }
+    (buf, truncated)
+}
+
+/// git 子进程执行结果：状态 + 有界摘要。
+#[derive(Debug)]
+struct GitCommandOutput {
+    status: std::process::ExitStatus,
+    summary: String,
+}
+
+/// 把 git 子进程的 stdout/stderr 摘要成一段有界文本。
+///
+/// 与 `summarize_process_output` 同口径（优先 stderr，其次 stdout，否则 exit status），
+/// 但输入已经过 `read_all_bounded` 限制在 `MAX_GIT_OUTPUT_BYTES` 内；
+/// 被截断时在末尾追加 `output_truncated_marker`，让调用方知道输出不完整。
+fn summarize_git_output(
+    stdout: &[u8],
+    stdout_truncated: bool,
+    stderr: &[u8],
+    stderr_truncated: bool,
+    status: &std::process::ExitStatus,
+) -> String {
+    let (text, truncated) = if !stderr.trim_ascii().is_empty() {
+        (stderr, stderr_truncated)
+    } else if !stdout.trim_ascii().is_empty() {
+        (stdout, stdout_truncated)
+    } else {
+        return format!("exit status {:?}", status.code());
+    };
+    let mut summary = String::from_utf8_lossy(text).trim().to_string();
+    if truncated {
+        summary.push('\n');
+        summary.push_str(&output_truncated_marker(MAX_GIT_OUTPUT_BYTES));
+    }
+    summary
+}
+
+/// 插件安装/更新路径上的 git 子进程统一入口。
+///
+/// 三件事一次做完，调用方不用各自重复：
+/// 1. 设置 `GIT_TERMINAL_PROMPT=0`，私有仓库/需要认证的远端直接失败而不是等凭据提示；
+/// 2. 套上 `timeout`，超时返回带动作名的错误（`"{action} timed out after {secs}s: {target}"`）；
+/// 3. 超时后按 PID `start_kill` 并 `wait` 回收子进程，同时丢弃已读管道，
+///    避免留下挂住的 git 进程和半成品目录。
+///
+/// 输出用 `read_all_bounded` 有界读取，而不是 `output()`（后者会把任意大的
+/// stdout/stderr 全部收集进内存）。
+async fn run_git_command(
+    action: &str,
+    target: &str,
+    cmd: &mut tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Result<GitCommandOutput, String> {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to run `{action}`: {e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    // stdout 与 stderr 必须并发读取：若先读完 stdout 再读 stderr，子进程
+    // 在 stderr 写满管道（64KB）时会阻塞在 write 上，永远等不到 stdout EOF。
+    let read_output = async {
+        let (stdout_pair, stderr_pair) = tokio::join!(
+            async {
+                match stdout_pipe.as_mut() {
+                    Some(pipe) => read_all_bounded(pipe, MAX_GIT_OUTPUT_BYTES).await,
+                    None => (Vec::new(), false),
+                }
+            },
+            async {
+                match stderr_pipe.as_mut() {
+                    Some(pipe) => read_all_bounded(pipe, MAX_GIT_OUTPUT_BYTES).await,
+                    None => (Vec::new(), false),
+                }
+            }
+        );
+        let (stdout, stdout_truncated) = stdout_pair;
+        let (stderr, stderr_truncated) = stderr_pair;
+        (stdout, stdout_truncated, stderr, stderr_truncated)
+    };
+
+    let result = tokio::time::timeout(timeout, async {
+        let (output, status) = tokio::join!(read_output, child.wait());
+        (output, status)
+    })
+    .await;
+
+    match result {
+        Ok(((stdout, stdout_truncated, stderr, stderr_truncated), status)) => {
+            let status = status.map_err(|e| format!("failed to wait `{action}`: {e}"))?;
+            let summary = summarize_git_output(
+                &stdout,
+                stdout_truncated,
+                &stderr,
+                stderr_truncated,
+                &status,
+            );
+            Ok(GitCommandOutput { status, summary })
+        }
+        Err(_) => {
+            // 显式按 PID 终止并回收；不按进程名杀，避免误伤同名的其他 git 进程。
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            Err(format!(
+                "{action} timed out after {}s: {target}",
+                timeout.as_secs_f64()
+            ))
+        }
+    }
+}
+
 pub async fn install_plugin_git(
     project_root: &Path,
     source: &str,
@@ -665,38 +829,58 @@ pub async fn install_plugin_git(
     validate_new_plugin_name(plugin_name)?;
 
     let dst = prepare_install_destination(project_root, plugin_name, scope).await?;
+    let git_timeout = std::time::Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS);
 
-    let clone = tokio::process::Command::new("git")
-        .arg("clone")
-        .arg(source)
-        .arg(&dst)
-        .output()
-        .await
-        .map_err(|e| format!("failed to run `git clone`: {}", e))?;
+    let clone = match run_git_command(
+        "git clone",
+        source,
+        tokio::process::Command::new("git")
+            .arg("clone")
+            .arg(source)
+            .arg(&dst),
+        git_timeout,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(err) => {
+            // 超时或启动失败：清掉半成品目录，不把残缺仓库留在插件目录里。
+            let _ = tokio::fs::remove_dir_all(&dst).await;
+            return Err(err);
+        }
+    };
     if !clone.status.success() {
         let _ = tokio::fs::remove_dir_all(&dst).await;
         return Err(format!(
             "git clone failed (source={}): {}",
-            source,
-            summarize_process_output(&clone)
+            source, clone.summary
         ));
     }
 
     if let Some(reference) = git_ref.filter(|r| !r.trim().is_empty()) {
-        let checkout = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(&dst)
-            .arg("checkout")
-            .arg(reference)
-            .output()
-            .await
-            .map_err(|e| format!("failed to run `git checkout`: {}", e))?;
+        let checkout = match run_git_command(
+            "git checkout",
+            reference,
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&dst)
+                .arg("checkout")
+                .arg(reference),
+            git_timeout,
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&dst).await;
+                return Err(err);
+            }
+        };
         if !checkout.status.success() {
             let _ = tokio::fs::remove_dir_all(&dst).await;
             return Err(format!(
                 "git checkout failed (ref={}): {}",
-                reference,
-                summarize_process_output(&checkout)
+                reference, checkout.summary
             ));
         }
     }
@@ -762,14 +946,16 @@ pub async fn update_plugin(
                 });
             }
 
-            let pull = tokio::process::Command::new("git")
-                .arg("-C")
-                .arg(&plugin.root)
-                .arg("pull")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .await
-                .map_err(|e| format!("failed to run `git pull`: {}", e))?;
+            let pull = run_git_command(
+                "git pull",
+                plugin_name,
+                tokio::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&plugin.root)
+                    .arg("pull"),
+                std::time::Duration::from_secs(GIT_COMMAND_TIMEOUT_SECS),
+            )
+            .await?;
 
             if pull.status.success() {
                 // scope 感知：插件的 entry 记在哪份 manifest 就更新哪份 ——
@@ -784,7 +970,7 @@ pub async fn update_plugin(
                 save_manifest_scoped(project_root, &plugin.entry.scope, &manifest).await?;
             }
 
-            let out = summarize_process_output(&pull);
+            let out = pull.summary.clone();
             Ok(UpdatePluginResult {
                 plugin_name: plugin_name.to_string(),
                 install_type: "git".to_string(),
@@ -1354,17 +1540,17 @@ mod plugin_name_traversal_tests {
     use std::sync::Mutex;
 
     /// 串行化会改写进程环境变量的用例（lib 测试本来就用 `--test-threads=1`）。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// 把 `STAR_CONFIG_DIR` 指向工作树内的临时目录、关闭日志，并在 Drop 时还原。
-    struct PluginTestEnv {
+    pub(super) struct PluginTestEnv {
         _config_dir: tempfile::TempDir,
         previous_config_dir: Option<OsString>,
         previous_log_enabled: Option<OsString>,
     }
 
     impl PluginTestEnv {
-        fn install() -> Self {
+        pub(super) fn install() -> Self {
             let target_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
             std::fs::create_dir_all(&target_root).expect("mkdir target");
             let config_dir = tempfile::tempdir_in(&target_root).expect("tmp config dir");
@@ -1572,5 +1758,293 @@ mod plugin_name_traversal_tests {
         assert!(err.contains("escapes"), "unexpected error: {err}");
         assert!(outside.exists(), "outside dir must survive");
         assert!(outside_sentinel.exists(), "outside sentinel must survive");
+    }
+}
+
+#[cfg(test)]
+mod git_subprocess_hardening_tests {
+    use super::*;
+    use crate::core::plugins::plugin_name_traversal_tests::{PluginTestEnv, ENV_LOCK};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    /// 构造一条会持续输出大量数据的命令（约 1.2 MB，超过 `MAX_GIT_OUTPUT_BYTES`）。
+    fn flood_command() -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.arg("/C").arg(
+                "for /L %i in (1,1,15000) do @echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            );
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c").arg(
+                "yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | head -c 200000",
+            );
+            cmd
+        }
+    }
+
+    /// 构造一条输出 `hello` 并回显 `GIT_TERMINAL_PROMPT` 的小命令。
+    fn small_command() -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.arg("/C").arg("echo hello & echo %GIT_TERMINAL_PROMPT%");
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg("echo hello; echo \"$GIT_TERMINAL_PROMPT\"");
+            cmd
+        }
+    }
+
+    /// 构造一条长睡命令：启动后把自身 PID 写到 `pid_file`，再睡 30 秒。
+    fn sleeper_with_pid_file(pid_file: &Path) -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("powershell");
+            cmd.arg("-NoProfile")
+                .arg("-NonInteractive")
+                .arg("-Command")
+                .arg(format!(
+                    "Set-Content -Path '{}' -Value $PID; Start-Sleep -Seconds 30",
+                    pid_file.display()
+                ));
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("echo $$ > '{}'; sleep 30", pid_file.display()));
+            cmd
+        }
+    }
+
+    /// 构造一条短睡命令（不需要 PID 文件，仅验证超时快速返回）。
+    ///
+    /// 直接启动子进程本身，不经过 `cmd /C` / `sh -c`：Windows 上杀掉 `cmd` 后
+    /// 孙进程仍持有管道，会让阻塞读线程一直等，测不出超时路径的真实行为。
+    fn plain_sleeper() -> tokio::process::Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = tokio::process::Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = tokio::process::Command::new("sleep");
+            cmd.arg("30");
+            cmd
+        }
+    }
+
+    fn pid_exists(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output();
+            match output {
+                Ok(out) => String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('"')),
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    }
+
+    fn read_pid(pid_file: &Path) -> Option<u32> {
+        let text = std::fs::read_to_string(pid_file).ok()?;
+        text.trim().parse::<u32>().ok()
+    }
+
+    fn run<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().expect("rt").block_on(fut)
+    }
+
+    /// 超时路径：给定很短超时对长睡命令返回带动作名的超时错误，而不是挂住。
+    #[test]
+    fn run_git_command_times_out_instead_of_hanging() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+
+        let started = std::time::Instant::now();
+        let mut cmd = plain_sleeper();
+        // 外层 15s 只是保险；被测函数自己应在 50ms 后返回超时错误。
+        let result = run(async {
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                run_git_command(
+                    "git clone",
+                    "https://example.invalid/repo.git",
+                    &mut cmd,
+                    Duration::from_millis(50),
+                ),
+            )
+            .await
+        })
+        .expect("run_git_command must return before the outer 15s guard");
+        let elapsed = started.elapsed();
+
+        let err = result.expect_err("a 30s sleeper with a 50ms timeout must fail");
+        assert!(
+            err.contains("git clone timed out after")
+                && err.contains("https://example.invalid/repo.git"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "timeout should return promptly, took {elapsed:?}"
+        );
+    }
+
+    /// 超时后子进程必须已按 PID 被终止并回收，而不是留在后台继续跑。
+    #[test]
+    fn run_git_command_kills_child_on_timeout() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let pid_file = tmp.path().join("sleeper.pid");
+        let mut cmd = sleeper_with_pid_file(&pid_file);
+        // Windows 上 powershell 启动需要 1 秒左右，给足启动时间再验证 PID 写入。
+        let timeout = if cfg!(windows) {
+            Duration::from_secs(8)
+        } else {
+            Duration::from_millis(300)
+        };
+        let result = run(async {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                run_git_command("git pull", "demo-plugin", &mut cmd, timeout),
+            )
+            .await
+        })
+        .expect("run_git_command must return before the outer 20s guard");
+        assert!(result.is_err(), "sleeper must time out");
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("git pull timed out after") && err.contains("demo-plugin"),
+            "unexpected error: {err}"
+        );
+
+        let pid =
+            read_pid(&pid_file).expect("sleeper should have written its pid before being killed");
+        // 给操作系统一点时间完成回收，再确认该 PID 已不存在。
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !pid_exists(pid),
+            "child process {pid} should have been killed by PID after timeout"
+        );
+    }
+
+    /// 输出上限：超大量输出只保留 `MAX_GIT_OUTPUT_BYTES`，并在摘要末尾追加截断标记。
+    #[test]
+    fn run_git_command_bounds_output_and_marks_truncation() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+
+        let mut cmd = flood_command();
+        let result = run(run_git_command(
+            "git clone",
+            "source",
+            &mut cmd,
+            Duration::from_secs(60),
+        ))
+        .expect("flood command should finish successfully");
+        assert!(result.status.success(), "flood command should exit 0");
+
+        let marker = output_truncated_marker(MAX_GIT_OUTPUT_BYTES);
+        assert!(
+            result.summary.ends_with(&marker),
+            "truncated summary must end with the marker, got tail: {:?}",
+            result.summary.chars().rev().take(80).collect::<String>()
+        );
+        assert!(
+            result.summary.len() <= MAX_GIT_OUTPUT_BYTES + 1 + marker.len(),
+            "summary must stay bounded, got {} bytes",
+            result.summary.len()
+        );
+        assert!(
+            !result.summary.contains('B'),
+            "only the first chunk (all 'A') should be kept"
+        );
+    }
+
+    /// 小输出不被截断、内容完整；同时验证 git 子进程带上了 `GIT_TERMINAL_PROMPT=0`。
+    #[test]
+    fn run_git_command_keeps_small_output_intact_and_sets_git_env() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = PluginTestEnv::install();
+
+        let mut cmd = small_command();
+        let result = run(run_git_command(
+            "git clone",
+            "source",
+            &mut cmd,
+            Duration::from_secs(30),
+        ))
+        .expect("small command should finish");
+        assert!(result.status.success(), "small command should exit 0");
+        // Windows 的 cmd echo 带 \r\n，按行比较避免平台差异。
+        let lines: Vec<&str> = result.summary.lines().map(str::trim).collect();
+        assert_eq!(
+            lines,
+            vec!["hello", "0"],
+            "unexpected summary: {:?}",
+            result.summary
+        );
+        assert!(
+            !result.summary.contains("truncated"),
+            "small output must not carry a truncation marker"
+        );
+    }
+
+    /// `read_all_bounded`：读满上限后停止保存但继续排空，写端不会被管道阻塞。
+    #[test]
+    fn read_all_bounded_truncates_and_drains() {
+        let (bytes, truncated) = run(async {
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            let writer_task = tokio::spawn(async move {
+                // 写入远超上限的数据；若读端不排空，duplex 写端会一直阻塞。
+                for _ in 0..200 {
+                    writer.write_all(&[b'x'; 64]).await.expect("write");
+                }
+                writer.shutdown().await.expect("shutdown");
+            });
+            let (bytes, truncated) = read_all_bounded(&mut reader, 128).await;
+            writer_task
+                .await
+                .expect("writer must not be blocked by the reader");
+            (bytes, truncated)
+        });
+        assert_eq!(bytes.len(), 128);
+        assert!(bytes.iter().all(|b| *b == b'x'));
+        assert!(truncated);
+
+        // 未超过上限时不截断。
+        let (bytes, truncated) = run(async {
+            let mut small: &[u8] = b"hello";
+            read_all_bounded(&mut small, 128).await
+        });
+        assert_eq!(bytes, b"hello");
+        assert!(!truncated);
     }
 }

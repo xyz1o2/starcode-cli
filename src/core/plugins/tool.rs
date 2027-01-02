@@ -1,4 +1,4 @@
-use super::{PluginToolPermission, ResolvedPluginTool};
+use super::{output_truncated_marker, read_all_bounded, PluginToolPermission, ResolvedPluginTool};
 use crate::core::tools::{
     BaseDeclarativeTool, ConfirmationType, Kind, ToolCallConfirmationDetails, ToolError,
     ToolInvocation, ToolLocation, ToolResult,
@@ -6,9 +6,15 @@ use crate::core::tools::{
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 const DEFAULT_PLUGIN_TOOL_TIMEOUT_SECS: u64 = 180;
+
+/// 插件工具 stdout / stderr 各自最多保留的字节数（1 MiB）。
+///
+/// 超过上限的输出仍会继续读取并丢弃，避免子进程阻塞在管道写上；
+/// 保留的部分末尾会追加 `output_truncated_marker` 标记，提示调用方与模型发生了截断。
+const MAX_PLUGIN_TOOL_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub fn build_plugin_declarative_tools(
     tools: Vec<ResolvedPluginTool>,
@@ -247,21 +253,30 @@ impl ToolInvocation for PluginToolInvocation {
                 }
             }
 
+            // 输出读取有界：每个管道最多保留 MAX_PLUGIN_TOOL_OUTPUT_BYTES，
+            // 超出部分继续读取并丢弃，避免子进程阻塞在管道写上；被截断时在末尾
+            // 追加明确标记，`task_output_text` 再把字节转成 String 交给调用方。
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(mut stdout) = stdout {
-                    let _ = stdout.read_to_end(&mut buf).await;
+                match stdout {
+                    Some(mut stdout) => {
+                        let (bytes, truncated) =
+                            read_all_bounded(&mut stdout, MAX_PLUGIN_TOOL_OUTPUT_BYTES).await;
+                        finalize_bounded_output(bytes, truncated, MAX_PLUGIN_TOOL_OUTPUT_BYTES)
+                    }
+                    None => Vec::new(),
                 }
-                buf
             });
             let stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(mut stderr) = stderr {
-                    let _ = stderr.read_to_end(&mut buf).await;
+                match stderr {
+                    Some(mut stderr) => {
+                        let (bytes, truncated) =
+                            read_all_bounded(&mut stderr, MAX_PLUGIN_TOOL_OUTPUT_BYTES).await;
+                        finalize_bounded_output(bytes, truncated, MAX_PLUGIN_TOOL_OUTPUT_BYTES)
+                    }
+                    None => Vec::new(),
                 }
-                buf
             });
 
             let timeout = std::time::Duration::from_secs(plugin_tool_timeout_secs());
@@ -499,6 +514,18 @@ fn plugin_tool_timeout_secs() -> u64 {
         .unwrap_or(DEFAULT_PLUGIN_TOOL_TIMEOUT_SECS)
 }
 
+/// 把有界读取的结果整理成最终字节：被截断时在末尾追加明确标记，
+/// 让调用方和模型知道输出不完整，而不是悄悄丢掉剩余内容。
+fn finalize_bounded_output(bytes: Vec<u8>, truncated: bool, limit: usize) -> Vec<u8> {
+    if !truncated {
+        return bytes;
+    }
+    let mut out = bytes;
+    out.extend_from_slice(b"\n");
+    out.extend_from_slice(output_truncated_marker(limit).as_bytes());
+    out
+}
+
 async fn task_output_text(task: tokio::task::JoinHandle<Vec<u8>>) -> String {
     let bytes = task.await.unwrap_or_default();
     String::from_utf8_lossy(&bytes).trim().to_string()
@@ -729,5 +756,137 @@ mod tests {
         let zh = keys_of("zh-CN", "tool.plugin.");
         assert_eq!(en, zh);
         assert!(en.len() >= 6, "{en:?}");
+    }
+}
+
+#[cfg(test)]
+mod plugin_tool_output_bound_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    /// 测试会起真实子进程并串行运行（lib 测试本来就是单线程）。
+    fn run<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Runtime::new().expect("rt").block_on(fut)
+    }
+
+    /// 把一组参数打包成 `PluginToolInvocation` 方便直接调用 `execute`。
+    fn invocation_for(
+        command: &str,
+        args: &[&str],
+        working_dir: &std::path::Path,
+    ) -> PluginToolInvocation {
+        PluginToolInvocation {
+            spec: ResolvedPluginTool {
+                name: "flood".to_string(),
+                description: String::new(),
+                input_schema: json!({"type": "object"}),
+                command: command.to_string(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                required_permission: PluginToolPermission::ReadOnly,
+                source: "local".to_string(),
+                plugin_name: "demo".to_string(),
+                working_dir: working_dir.to_path_buf(),
+                project_root: working_dir.to_path_buf(),
+            },
+            params: json!({}),
+        }
+    }
+
+    /// 正常小输出不被截断、内容完整。
+    #[test]
+    fn plugin_tool_small_output_is_complete_and_unmarked() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        #[cfg(windows)]
+        let (command, args): (&str, Vec<&str>) = ("cmd", vec!["/C", "echo", "hello-plugin"]);
+        #[cfg(not(windows))]
+        let (command, args): (&str, Vec<&str>) = ("echo", vec!["hello-plugin"]);
+
+        let invocation = invocation_for(command, &args, tmp.path());
+        let result = run(invocation.execute(None, None)).expect("execute ok");
+        let output = result.output;
+        assert!(output.contains("hello-plugin"), "output: {output}");
+        assert!(
+            !output.contains("truncated"),
+            "small output must not carry a truncation marker: {output}"
+        );
+        assert!(
+            result.error.is_none(),
+            "small successful output must not be an error"
+        );
+    }
+
+    /// 持续输出大量数据时，stdout 有界读取、读回不超过上限且带截断标记，
+    /// 同时子进程不会因管道写满而卡住。
+    #[test]
+    fn plugin_tool_flood_output_is_bounded_and_marked() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        // 先确认 flood 命令能跑通，并拿到它产生的数据量。
+        #[cfg(windows)]
+        let (command, args): (&str, Vec<&str>) = (
+            "cmd",
+            vec![
+                "/C",
+                "for /L %i in (1,1,20000) do @echo AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args): (&str, Vec<&str>) = (
+            "sh",
+            vec!["-c", "yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA | head -c 2000000"],
+        );
+
+        let invocation = invocation_for(command, &args, tmp.path());
+        // 外层 30s 只是保险：子进程若因管道写满卡住，测试也不会挂死。
+        let result = run(async {
+            tokio::time::timeout(Duration::from_secs(30), invocation.execute(None, None)).await
+        })
+        .expect("execute must finish within 30s")
+        .expect("execute ok");
+
+        // stdout 被截断时必须带标记；小输出测试已经覆盖了不截断的情况。
+        let marker = output_truncated_marker(MAX_PLUGIN_TOOL_OUTPUT_BYTES);
+        let output = result.output;
+        assert!(
+            output.contains(&marker) || output.contains("truncated"),
+            "flood output should be marked truncated, got tail: {:?}",
+            output.chars().rev().take(80).collect::<String>()
+        );
+        // 读回的有效内容不应超过上限太多（仅保留上限 + 标记长度）。
+        let limit = MAX_PLUGIN_TOOL_OUTPUT_BYTES + 1 + marker.len();
+        assert!(
+            output.len() <= limit,
+            "output should stay near the limit ({limit} bytes), got {} bytes",
+            output.len()
+        );
+    }
+
+    /// `read_all_bounded`：读满上限后停止保存但继续排空，写端不会被管道阻塞。
+    #[test]
+    fn read_all_bounded_truncates_and_drains() {
+        let (bytes, truncated) = run(async {
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            let writer_task = tokio::spawn(async move {
+                for _ in 0..200 {
+                    writer.write_all(&[b'x'; 64]).await.expect("write");
+                }
+                writer.shutdown().await.expect("shutdown");
+            });
+            let (bytes, truncated) = read_all_bounded(&mut reader, 128).await;
+            writer_task
+                .await
+                .expect("writer must not be blocked by the reader");
+            (bytes, truncated)
+        });
+        assert_eq!(bytes.len(), 128);
+        assert!(bytes.iter().all(|b| *b == b'x'));
+        assert!(truncated);
+
+        let (bytes, truncated) = run(async {
+            let mut small: &[u8] = b"hello";
+            read_all_bounded(&mut small, 128).await
+        });
+        assert_eq!(bytes, b"hello");
+        assert!(!truncated);
     }
 }
