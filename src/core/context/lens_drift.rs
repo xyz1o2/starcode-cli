@@ -7,9 +7,8 @@
 //! - `Unbaselined`：磁盘有且在 scope 内（Index/Observe），但 baseline 没记 → 待补。
 
 use super::lens::ScopeRole;
-use super::lens_build::Baseline;
+use super::lens_build::{hash_file, Baseline};
 use super::lens_scope::{evaluate, ScopeProfile};
-use crate::core::utils::paths::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -35,6 +34,9 @@ impl DriftReport {
 }
 
 /// 扫描磁盘当前状态：非 Exclude 文件 → (role, sha)。
+///
+/// 指纹走 `lens_build::hash_file` 的流式 SHA-256（与基线同一实现），
+/// 不再把整个文件读进内存；读不了的文件与之前一样跳过。
 fn scan_current(root: &Path, profile: ScopeProfile) -> BTreeMap<String, (ScopeRole, String)> {
     let mut map = BTreeMap::new();
     let opts = crate::utils::file_walk::WalkOptions::new();
@@ -56,8 +58,8 @@ fn scan_current(root: &Path, profile: ScopeProfile) -> BTreeMap<String, (ScopeRo
         if role == ScopeRole::Exclude {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(path) {
-            map.insert(rel, (role, sha256_hex(&bytes)));
+        if let Some(sha) = hash_file(path) {
+            map.insert(rel, (role, sha));
         }
     }
     map
@@ -154,6 +156,44 @@ mod tests {
             "{r:?}"
         );
         assert!(!r.is_aligned());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 大文件（Index 与 Observe 各一个）在 build 之后必须判定为 aligned：
+    /// 证明 scan_current 的流式哈希与基线记的指纹逐字节一致。
+    #[test]
+    fn oversized_files_do_not_cause_false_drift() {
+        let root = tmp_root();
+        fs::create_dir_all(root.join("src/runtime")).unwrap();
+        fs::create_dir_all(root.join("src/utils")).unwrap();
+        let mut huge_index = String::from("pub fn huge_index() {}\n");
+        let mut huge_observe = String::from("pub fn huge_observe() {}\n");
+        while huge_index.len() as u64 <= super::super::lens_build::MAX_FILE_BYTES {
+            huge_index.push_str("// filler filler filler filler filler filler filler\n");
+            huge_observe.push_str("// filler filler filler filler filler filler filler\n");
+        }
+        fs::write(root.join("src/runtime/huge_index.rs"), &huge_index).unwrap();
+        fs::write(root.join("src/utils/huge_observe.rs"), &huge_observe).unwrap();
+
+        let b = build_structural_index(&root, ScopeProfile::Core);
+        let report = detect_drift(&root, ScopeProfile::Core, &b.baseline, &index_set(&b.index));
+        assert!(report.is_aligned(), "unexpected drift: {report:?}");
+
+        // 改一个大文件后必须报 stale（内容确实被重新哈希）。
+        fs::write(
+            root.join("src/utils/huge_observe.rs"),
+            format!("{huge_observe}// tail\n"),
+        )
+        .unwrap();
+        let after = detect_drift(&root, ScopeProfile::Core, &b.baseline, &index_set(&b.index));
+        assert!(
+            after
+                .stale
+                .contains(&"src/utils/huge_observe.rs".to_string()),
+            "{after:?}"
+        );
+        assert!(!after.is_aligned());
 
         fs::remove_dir_all(&root).ok();
     }

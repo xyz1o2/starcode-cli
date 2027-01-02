@@ -1985,12 +1985,27 @@ fn format_ripgrep_results(
 /// This is a lighter-weight scan than SearchEngine building — it only needs to
 /// parse call-graph-capable files (Rust/Python/JS/TS/Go/Java/C/C++) and extract
 /// function definitions and call sites.
+///
+/// 有界读取口径与 [`crate::core::context::indexer`] 及
+/// [`crate::core::context::call_graph_db::sync`] 完全一致：
+/// - 先收集受支持语言文件并按 rel 排序（符号 id 分配确定，且累计预算的
+///   截断点与库路径相同）；
+/// - 超过 `INDEX_MAX_FILE_BYTES` 的文件跳过（不读）；
+/// - 累计读取超过 `INDEX_MAX_TOTAL_BYTES` 后停止；
+/// - 读取走 `read_text_bounded`，含 NUL 的二进制文件（`is_probably_binary`）
+///   不贡献符号。
 pub fn build_call_graph(
     root: &Path,
 ) -> Result<CallGraph, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::core::context::indexer::{
+        is_probably_binary, read_text_bounded, INDEX_MAX_FILE_BYTES, INDEX_MAX_TOTAL_BYTES,
+    };
+
     let mut file_symbols: Vec<FileSymbols> = Vec::new();
     let mut next_id: symbol::SymbolId = 0;
 
+    // 1. 收集受支持语言的文件，统一按 rel_path 排序。
+    let mut files: Vec<(String, PathBuf, String)> = Vec::new();
     for result in crate::utils::file_walk::walk(root, &walk_options()) {
         let entry = match result {
             Ok(e) => e,
@@ -2006,24 +2021,46 @@ pub fn build_call_graph(
             None => continue,
         };
 
-        let language = symbol::language_for_file(ext);
-        if language.is_none() {
+        if symbol::language_for_file(ext).is_none() {
             continue;
         }
-
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
 
         let rel_path = path
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        files.push((rel_path, path.to_path_buf(), ext.to_string()));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
 
-        if let Some(fs) =
-            symbol::extract_symbols(&content, &rel_path, ext, &language.unwrap(), &mut next_id)
+    let mut hashed_bytes = 0u64;
+    for (rel_path, path, ext) in &files {
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        let size = meta.len();
+        // 单文件上限：不读。
+        if size > INDEX_MAX_FILE_BYTES {
+            continue;
+        }
+        // 累计预算耗尽：停止（与 Indexer 同口径）。
+        if hashed_bytes.saturating_add(size) > INDEX_MAX_TOTAL_BYTES {
+            break;
+        }
+        let Some(content) = read_text_bounded(path, INDEX_MAX_FILE_BYTES) else {
+            continue;
+        };
+        if is_probably_binary(&content) {
+            continue;
+        }
+        hashed_bytes += size;
+        let Some(language) = symbol::language_for_file(ext) else {
+            continue;
+        };
+
+        if let Some(fs) = symbol::extract_symbols(&content, rel_path, ext, &language, &mut next_id)
         {
             file_symbols.push(fs);
         }
@@ -3869,6 +3906,31 @@ mod tests {
         assert!(
             out.contains("auth_handler"),
             "分词检索应命中 auth_handler: {out}"
+        );
+    }
+
+    /// 内存 build_call_graph 对超过单文件上限的文件不读、不解析，
+    /// 正常文件仍贡献符号。
+    #[test]
+    fn build_call_graph_skips_oversized_files_and_keeps_small_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/small.rs", "fn small_symbol() {}\n");
+        let mut huge = String::from("pub fn huge_symbol() {}\n");
+        while huge.len() as u64 <= crate::core::context::indexer::INDEX_MAX_FILE_BYTES {
+            huge.push_str("// filler filler filler filler filler filler filler filler\n");
+        }
+        write(root, "src/huge.rs", &huge);
+
+        let graph = build_call_graph(root).unwrap();
+        assert!(
+            graph.find_symbols("huge_symbol").is_empty(),
+            "超过单文件上限的文件符号不应出现: {:?}",
+            graph.find_symbols("huge_symbol")
+        );
+        assert!(
+            !graph.find_symbols("small_symbol").is_empty(),
+            "小文件符号应出现"
         );
     }
 }

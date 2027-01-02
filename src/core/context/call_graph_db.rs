@@ -71,12 +71,21 @@ pub(crate) fn project_root(root: &Path) -> PathBuf {
 }
 
 /// 一次同步的可观测结果（日志与测试共用）。
+///
+/// 有界读取口径与 [`super::indexer`] 一致：超过单文件上限
+/// （`INDEX_MAX_FILE_BYTES`）的文件**不解析、不哈希**；该路径仍记入 `seen`，
+/// 因此已入库的旧行保留（不会被当成已删除），新出现的大文件不入库。
+/// 累计预算（`INDEX_MAX_TOTAL_BYTES`）耗尽后停止处理新文件，截断点与内存
+/// `build_call_graph` 相同（两侧都先按 rel 排序）；截断点之后尚未处理、
+/// 且库中有旧行的文件会被当作移除，这样库图与内存图保持等价。
 #[derive(Debug, Default, Clone)]
 pub struct SyncReport {
     pub files_total: usize,
     pub fast_path_skips: usize,
     pub reparsed: usize,
     pub removed: usize,
+    /// 因超过单文件上限而未读取的文件数。
+    pub skipped_large: usize,
     pub elapsed_ms: u128,
 }
 
@@ -245,6 +254,7 @@ fn sync_once(root: &Path, db: &Path) -> Result<SyncReport, Box<dyn Error + Send 
 
     let mut staged: Vec<StagedChange> = Vec::new();
     let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
+    let mut hashed_bytes = 0u64;
 
     for (rel, path) in &files {
         seen.insert(rel.clone());
@@ -256,19 +266,39 @@ fn sync_once(root: &Path, db: &Path) -> Result<SyncReport, Box<dyn Error + Send 
         let size = meta.len();
         let mtime_ms = mtime_millis(&meta);
 
+        // 单文件上限：不读不哈希。与 Indexer 同口径；`seen` 已记录，旧行保留。
+        if size > super::indexer::INDEX_MAX_FILE_BYTES {
+            report.skipped_large += 1;
+            continue;
+        }
+
+        // 累计预算耗尽：停止处理新文件。与 Indexer / 内存 build_call_graph 同口径
+        // （`files` 已按 rel 排序，两侧截断点一致）。预算按文件大小计入，
+        // 快路径命中的文件同样计入 —— 否则库路径会比内存路径多看文件。
+        if hashed_bytes.saturating_add(size) > super::indexer::INDEX_MAX_TOTAL_BYTES {
+            break;
+        }
+
         // 快路径：size/mtime 都未变 → 零读取、零哈希（同 Indexer::is_unchanged_fast）。
         if let Some(prev) = previous.get(rel) {
             if prev.size == size && prev.mtime_ms == mtime_ms && mtime_ms != 0 {
+                hashed_bytes += size;
                 report.fast_path_skips += 1;
                 continue;
             }
         }
 
-        let content = match fs::read_to_string(path) {
-            Ok(content) => content,
-            // 与 build_call_graph 一致：读不了（二进制/权限）就不贡献符号。
-            Err(_) => continue,
+        let Some(content) =
+            super::indexer::read_text_bounded(path, super::indexer::INDEX_MAX_FILE_BYTES)
+        else {
+            // 与 build_call_graph 一致：读不了（权限/竞态）就不贡献符号。
+            continue;
         };
+        // 与 Indexer / build_call_graph 一致：二进制文件不贡献符号。
+        if super::indexer::is_probably_binary(&content) {
+            continue;
+        }
+        hashed_bytes += size;
         let hash = crate::core::utils::paths::sha256_hex(content.as_bytes());
 
         if let Some(prev) = previous.get(rel) {
@@ -1394,6 +1424,83 @@ mod tests {
         assert!(search_symbols(&root, "zzz_unrelated", 10)
             .unwrap()
             .is_empty());
+    }
+
+    /// 构造一个 > 512 KiB 的 Rust 源文件（符号 + 注释填充）。
+    fn huge_rust_source(symbol: &str) -> String {
+        let mut content = format!("pub fn {symbol}() {{}}\n");
+        while content.len() as u64 <= super::super::indexer::INDEX_MAX_FILE_BYTES {
+            content.push_str("// filler filler filler filler filler filler filler filler\n");
+        }
+        content
+    }
+
+    fn symbol_names(graph: &CallGraph) -> Vec<String> {
+        let mut names: Vec<String> = graph
+            .symbols()
+            .iter()
+            .map(|symbol| symbol.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// 超过单文件上限的文件不解析、不哈希；内存 build_call_graph 与库路径
+    /// 必须给出同样的符号集合（同一套跳过规则）。
+    #[test]
+    fn oversized_files_are_skipped_and_memory_build_matches_the_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/small.rs", "fn small_symbol() {}\n");
+        write(root, "src/huge.rs", &huge_rust_source("huge_symbol"));
+
+        let root = canonical(root);
+        let report = sync(&root).unwrap();
+        assert_eq!(
+            report.skipped_large, 1,
+            "大文件应计入 skipped_large: {report:?}"
+        );
+
+        let db = load_graph(&root).unwrap().expect("db has a graph");
+        assert!(
+            names(&db, "huge_symbol").is_empty(),
+            "超过单文件上限的文件不应入库: {:?}",
+            names(&db, "huge_symbol")
+        );
+        assert!(!names(&db, "small_symbol").is_empty(), "小文件符号应入库");
+
+        let memory = crate::core::tools::codebase_search::build_call_graph(&root).unwrap();
+        assert!(
+            names(&memory, "huge_symbol").is_empty(),
+            "内存路径同样应跳过超限文件"
+        );
+        assert!(!names(&memory, "small_symbol").is_empty());
+        assert_eq!(
+            symbol_names(&db),
+            symbol_names(&memory),
+            "库路径与内存路径的符号集合必须一致"
+        );
+    }
+
+    /// 已入库的小文件变大到超过上限：被跳过、旧行保留，不能误判为已删除。
+    #[test]
+    fn oversized_file_keeps_its_previously_indexed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "src/grow.rs", "fn grow_symbol() {}\n");
+        let root = canonical(root);
+        sync(&root).unwrap();
+        assert!(!names(&load_graph(&root).unwrap().unwrap(), "grow_symbol").is_empty());
+
+        write(&root, "src/grow.rs", &huge_rust_source("grow_symbol"));
+
+        let report = sync(&root).unwrap();
+        assert_eq!(report.skipped_large, 1, "{report:?}");
+        assert_eq!(report.removed, 0, "大文件不应被当作删除: {report:?}");
+        assert!(
+            !names(&load_graph(&root).unwrap().unwrap(), "grow_symbol").is_empty(),
+            "已入库的旧行必须保留"
+        );
     }
 
     /// 手动基准（不进 CI）：

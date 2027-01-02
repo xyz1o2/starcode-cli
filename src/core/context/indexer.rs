@@ -1,6 +1,7 @@
 use crate::core::utils::file_utils::read_file_with_encoding;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,13 +11,20 @@ use std::time::UNIX_EPOCH;
 /// 单文件索引上限：超过就不读不哈希。
 /// 与语义引擎的 `max_file_bytes` 同口径 —— 两个索引对"多大的文件算太大"
 /// 给不同答案，只会让人怀疑其中一个是 bug。
-const INDEX_MAX_FILE_BYTES: u64 = 512 * 1024;
+///
+/// `call_graph_db`、内存 `build_call_graph` 与 StarLens 都复用这一份口径，
+/// 不要在别处再写一份 512 KiB 常量。
+pub(crate) const INDEX_MAX_FILE_BYTES: u64 = 512 * 1024;
 
 /// 单次索引的累计读取上限。超过后停止读新文件并标记 `truncated`。
-const INDEX_MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
+/// `call_graph_db::sync` 与 `build_call_graph` 复用同一预算。
+pub(crate) const INDEX_MAX_TOTAL_BYTES: u64 = 12 * 1024 * 1024;
 
 /// 二进制探测窗口（字节）。
 const INDEX_BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+/// 流式 SHA-256 的固定读缓冲区大小。内存占用与文件大小无关。
+const SHA256_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 /// 串行化整个 read-modify-write。
 ///
@@ -392,10 +400,47 @@ impl Indexer {
 ///
 /// 对二进制做 lossy 解码再 SHA256 是纯浪费（而且哈希值毫无意义）。
 /// 只看前 8 KiB，避免在巨大的文本文件上做全量扫描。
-fn is_probably_binary(content: &str) -> bool {
+///
+/// `call_graph_db` 与内存 `build_call_graph` 复用同一探测，保证两条路径
+/// 对"哪些文件贡献符号"给出同一答案。
+pub(crate) fn is_probably_binary(content: &str) -> bool {
     let bytes = content.as_bytes();
     let probe = &bytes[..bytes.len().min(INDEX_BINARY_PROBE_BYTES)];
     probe.contains(&0)
+}
+
+/// 有界读取文本：先 `metadata` 看大小，超过 `max_bytes` 直接返回 `None`
+/// （**不读文件**），否则走 `read_file_with_encoding` 的同一套解码。
+///
+/// 是否过滤二进制由调用方决定（含 NUL 的内容照样返回 `Some`），与
+/// `read_file_with_encoding` 保持一致。
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let size = fs::metadata(path).ok()?.len();
+    if size > max_bytes {
+        return None;
+    }
+    read_file_with_encoding(path).ok()
+}
+
+/// 流式计算文件的 SHA-256（小写十六进制），结果与
+/// `sha256_hex(&fs::read(path)?)` 逐字节一致。
+///
+/// 固定 64 KiB 缓冲区循环读入，内存占用与文件大小无关。StarLens 的指纹
+/// （超限 Index 文件与 Observe 角色）走这里，不再把整文件读进内存。
+pub(crate) fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; SHA256_STREAM_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(crate::core::utils::paths::to_hex_lower(&hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -665,5 +710,76 @@ mod tests {
         let index = indexer.load_index_public_for_test();
         assert!(index.blobs.contains_key("src/b.rs"), "并发的更新不该被丢掉");
         assert!(index.blobs.contains_key("src/c.rs"), "并发的更新不该被丢掉");
+    }
+
+    // ── 共享有界读取 / 流式哈希辅助 ────────────────────────────────────────
+
+    #[test]
+    fn read_text_bounded_respects_the_byte_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("exact.txt");
+        let payload = "a".repeat(64);
+        fs::write(&path, &payload).unwrap();
+
+        // 恰好等于上限：返回完整内容。
+        assert_eq!(
+            read_text_bounded(&path, 64).as_deref(),
+            Some(payload.as_str()),
+            "恰好等于上限的文件应返回 Some"
+        );
+        // 小文件：返回完整内容。
+        assert_eq!(
+            read_text_bounded(&path, 1024).as_deref(),
+            Some(payload.as_str())
+        );
+        // 超限：不读，直接 None。
+        assert!(
+            read_text_bounded(&path, 63).is_none(),
+            "超过上限的文件必须返回 None"
+        );
+    }
+
+    #[test]
+    fn read_text_bounded_returns_none_for_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does_not_exist.txt");
+        assert!(read_text_bounded(&missing, 1024).is_none());
+    }
+
+    #[test]
+    fn read_text_bounded_returns_binary_content_verbatim() {
+        // 含 NUL 的二进制文件照样返回 Some：是否过滤由调用方（is_probably_binary）决定，
+        // 与 read_file_with_encoding 保持一致。
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("blob.bin");
+        let bytes = b"fn ok() {}\n\0\0\0not text\n";
+        fs::write(&path, bytes).unwrap();
+
+        let content = read_text_bounded(&path, 1024).expect("二进制内容也应返回 Some");
+        assert!(content.as_bytes().contains(&0), "NUL 字节应原样保留");
+        assert!(is_probably_binary(&content), "调用方应能识别为二进制");
+    }
+
+    #[test]
+    fn sha256_file_hex_matches_in_memory_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("empty.bin", Vec::new()),
+            ("small.txt", b"hello, bounded world".to_vec()),
+            // > 1 MiB：跨多个 64 KiB 缓冲区，验证流式拼接与一次性哈希一致。
+            (
+                "large.bin",
+                (0..(1024 * 1024 + 12_345))
+                    .map(|i| (i % 251) as u8)
+                    .collect(),
+            ),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.path().join(name);
+            fs::write(&path, &bytes).unwrap();
+            let expected = crate::core::utils::paths::sha256_hex(&bytes);
+            let actual = sha256_file_hex(&path).expect("stream hash");
+            assert_eq!(actual, expected, "{name} 的流式哈希必须与全量哈希一致");
+        }
     }
 }

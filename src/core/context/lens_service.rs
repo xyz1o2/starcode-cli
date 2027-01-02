@@ -3,8 +3,11 @@
 //! 门控默认全关（`STAR_LENS_ENABLED` 未设即 false），渐进开启；真正的注入与
 //! PreToolUse nudge 由调用方在确认 `is_enabled()` 后接入。
 
+use super::indexer::sha256_file_hex;
 use super::lens::WholeIndex;
-use super::lens_build::{build_structural_index, persist, Baseline, BuildResult, BuildStats};
+use super::lens_build::{
+    build_structural_index, persist, Baseline, BuildResult, BuildStats, MAX_FILE_BYTES,
+};
 use super::lens_drift::{detect_drift, DriftReport};
 use super::lens_extract::extract_structural;
 use super::lens_scope::{evaluate, ScopeProfile};
@@ -112,17 +115,38 @@ pub fn update(storage: &Storage, profile: ScopeProfile) -> Option<DriftReport> {
 
     // 重算 Stale + Unbaselined：按当前角色处理。
     for obj in drift.stale.iter().chain(drift.unbaselined.iter()) {
-        let Ok(bytes) = std::fs::read(root.join(obj)) else {
+        let path = root.join(obj);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+
+        // 超过单文件上限：与 `build_structural_index` 同口径 —— 只记指纹
+        // （流式哈希，不整文件读入），不解析、不建 entry，并清掉可能残留的旧 entry。
+        if size > MAX_FILE_BYTES {
+            let Ok(sha) = sha256_file_hex(&path) else {
+                continue;
+            };
+            baseline.objects.insert(obj.clone(), sha);
+            index.entries.retain(|e| &e.object != obj);
+            continue;
+        }
+
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
         let sha = sha256_hex(&bytes);
         baseline.objects.insert(obj.clone(), sha.clone());
         if evaluate(obj, profile) == ScopeRole::Index {
-            if let Ok(content) = String::from_utf8(bytes) {
-                let fresh = extract_structural(obj, &content, ScopeRole::Index, sha);
-                match index.entries.iter_mut().find(|e| &e.object == obj) {
-                    Some(slot) => *slot = fresh,
-                    None => index.entries.push(fresh),
+            match String::from_utf8(bytes) {
+                Ok(content) => {
+                    let fresh = extract_structural(obj, &content, ScopeRole::Index, sha);
+                    match index.entries.iter_mut().find(|e| &e.object == obj) {
+                        Some(slot) => *slot = fresh,
+                        None => index.entries.push(fresh),
+                    }
+                }
+                Err(_) => {
+                    // 非 UTF-8：重建时同样不建 entry（当 observe 处理），这里清掉旧 entry
+                    // 以保持 update 与 rebuild 等价。
+                    index.entries.retain(|e| &e.object != obj);
                 }
             }
         } else {
@@ -260,6 +284,68 @@ mod tests {
         assert!(idx.entries.iter().any(|e| e.object == "src/runtime/c.rs"));
         assert!(!idx.entries.iter().any(|e| e.object == "src/runtime/d.rs"));
         assert!(!base.objects.contains_key("src/runtime/d.rs"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// 大文件（> 上限）被改动后：check_drift 报 stale，update 之后再次 aligned，
+    /// 大 Index 文件仍无 entry，baseline 的 sha 等于新内容的全量哈希。
+    #[test]
+    fn update_realigns_changed_oversized_file_without_indexing_it() {
+        let root = tmp_root();
+        fs::create_dir_all(root.join("src/runtime")).unwrap();
+        let mut huge = String::from("pub fn huge_symbol() {}\n");
+        while huge.len() as u64 <= MAX_FILE_BYTES {
+            huge.push_str("// filler filler filler filler filler filler filler filler\n");
+        }
+        fs::write(root.join("src/runtime/huge.rs"), &huge).unwrap();
+        let storage = Storage::new(root.clone());
+        let built = rebuild(&storage, ScopeProfile::Core).unwrap();
+        assert!(
+            !built
+                .index
+                .entries
+                .iter()
+                .any(|e| e.object == "src/runtime/huge.rs"),
+            "大 Index 文件不应有 entry"
+        );
+        assert!(check_drift(&storage, ScopeProfile::Core)
+            .unwrap()
+            .is_aligned());
+
+        // 改掉大文件内容（仍 > 上限）。
+        let mut changed = format!("{huge}// changed tail\n");
+        while changed.len() as u64 <= MAX_FILE_BYTES {
+            changed.push_str("// more filler more filler more filler more filler\n");
+        }
+        assert_ne!(changed, huge);
+        fs::write(root.join("src/runtime/huge.rs"), &changed).unwrap();
+
+        let before = check_drift(&storage, ScopeProfile::Core).expect("drift");
+        assert!(
+            before.stale.contains(&"src/runtime/huge.rs".to_string()),
+            "大文件改动应报 stale: {before:?}"
+        );
+
+        let report = update(&storage, ScopeProfile::Core).expect("update");
+        assert!(!report.is_aligned(), "更新前应检测到漂移");
+        let after = check_drift(&storage, ScopeProfile::Core).expect("drift after");
+        assert!(after.is_aligned(), "update 后应再次对齐: {after:?}");
+
+        let (index, baseline) = load(&storage).unwrap();
+        assert!(
+            !index
+                .entries
+                .iter()
+                .any(|e| e.object == "src/runtime/huge.rs"),
+            "大 Index 文件仍不应有 entry"
+        );
+        let expected = crate::core::utils::paths::sha256_hex(changed.as_bytes());
+        assert_eq!(
+            baseline.objects.get("src/runtime/huge.rs"),
+            Some(&expected),
+            "baseline 的 sha 必须等于新内容的全量哈希"
+        );
 
         fs::remove_dir_all(&root).ok();
     }

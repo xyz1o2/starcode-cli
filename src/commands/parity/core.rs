@@ -30,13 +30,35 @@ pub async fn lens(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResu
         return Ok(());
     }
 
-    // status / update 本地直接算（不需模型）。
+    // status / update 本地直接算（不需模型）。两者都会遍历 + 读整个仓库，
+    // 放到阻塞线程池执行，避免同步卡住 TUI 界面；join 失败回退为「无索引」文案。
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let storage = Storage::new(cwd);
     let profile = lens_service::scope_profile();
     let out = match sub {
-        "status" | "" => render_lens_status(lens_service::check_drift(&storage, profile).as_ref()),
-        "update" => render_lens_update(lens_service::update(&storage, profile).as_ref()),
+        "status" | "" => {
+            let worker_storage = storage.clone();
+            let drift = tokio::task::spawn_blocking(move || {
+                lens_service::check_drift(&worker_storage, profile)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                log::warn!("lens status worker failed: {err}");
+                None
+            });
+            render_lens_status(drift.as_ref())
+        }
+        "update" => {
+            let worker_storage = storage.clone();
+            let drift =
+                tokio::task::spawn_blocking(move || lens_service::update(&worker_storage, profile))
+                    .await
+                    .unwrap_or_else(|err| {
+                        log::warn!("lens update worker failed: {err}");
+                        None
+                    });
+            render_lens_update(drift.as_ref())
+        }
         _ => crate::core::i18n::t1("cmd.lens.usage"),
     };
     push_msg(&mut ctx, out);
