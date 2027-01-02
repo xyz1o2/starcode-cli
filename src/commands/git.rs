@@ -1,7 +1,8 @@
 use crate::agent;
 use crate::commands::prompt::command_prompt;
 use crate::core;
-use clap::Subcommand;
+use clap::{FromArgMatches, Subcommand};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::types;
@@ -32,6 +33,57 @@ pub enum GitCommand {
     },
 }
 
+/// `-d/--directory` 会临时切换进程级 cwd；守卫在离开作用域（含 `?` 提前返回）时恢复原目录。
+///
+/// 局限：cwd 是进程级状态，切换期间并发运行的其它线程（如 TUI 的 `.star`/`Storage` 解析）
+/// 会看到被改过的目录。`/commit-and-push` 是单命令同步 await，风险低；彻底方案是让
+/// `handle_commit_and_push` 接受工作目录参数而不改进程 cwd。
+struct CwdGuard {
+    original: Option<PathBuf>,
+}
+
+impl CwdGuard {
+    fn capture() -> Result<Self, std::io::Error> {
+        Ok(Self {
+            original: Some(std::env::current_dir()?),
+        })
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() {
+            if let Err(error) = std::env::set_current_dir(&original) {
+                crate::utils::logging::append_debug_log_line(&format!(
+                    "[COMMANDS] failed to restore cwd to {}: {}",
+                    original.display(),
+                    error
+                ));
+            }
+        }
+    }
+}
+
+/// 解析 `/commit-and-push` 后面的参数。
+///
+/// clap 要求 argv[0] 是程序名、argv[1] 是子命令名，而子命令本身就叫
+/// `commit-and-push`，所以前缀必须出现两次。这里用字面量数组一次写清楚，
+/// 不要再写成两次 `once(...).chain(...)` —— 旧代码看起来像重复拼接。
+pub fn parse_commit_and_push_args(args: Vec<String>) -> Result<GitCommand, String> {
+    let cmd = clap::Command::new("commit-and-push");
+    let cmd = GitCommand::augment_subcommands(cmd);
+
+    let cli_args = ["commit-and-push", "commit-and-push"]
+        .into_iter()
+        .map(String::from)
+        .chain(args);
+
+    match cmd.try_get_matches_from(cli_args) {
+        Ok(matches) => GitCommand::from_arg_matches(&matches).map_err(|e| e.to_string()),
+        Err(e) => Err(e.render().to_string()),
+    }
+}
+
 pub async fn execute_git_command(command: GitCommand) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         GitCommand::CommitAndPush {
@@ -41,9 +93,13 @@ pub async fn execute_git_command(command: GitCommand) -> Result<(), Box<dyn std:
             model,
             max_tool_rounds,
         } => {
-            if directory != "." {
+            let _cwd_guard = if directory != "." {
+                let guard = CwdGuard::capture()?;
                 std::env::set_current_dir(&directory)?;
-            }
+                Some(guard)
+            } else {
+                None
+            };
             handle_commit_and_push(api_key, base_url, model, max_tool_rounds).await
         }
     }
@@ -91,10 +147,12 @@ async fn handle_commit_and_push(
     {
         key
     } else {
-        eprintln!(
-            "Error: API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
+        // 不再 `process::exit`：TUI 里退出会跳过 raw mode 清理与会话收尾。
+        // 由调用方决定收尾方式（CLI 子命令在 entry.rs 里打印并 exit，TUI 走失败卡片）。
+        return Err(
+            "API key required. Set STAR_API_KEY environment variable, use --api-key flag, or set \"apiKey\" field in ~/.star/user-settings.json"
+                .into(),
         );
-        crate::utils::logging::flush_and_exit(1);
     };
     let api_key = if api_key.trim().is_empty() {
         if let Some(provider_id) = effective_provider_id.as_deref() {
@@ -141,10 +199,10 @@ async fn handle_commit_and_push(
     let base_url = match resolved_base_url {
         Some(url) => url,
         None => {
-            eprintln!(
-                "Error: Base URL required. Set STAR_BASE_URL environment variable, use --base-url flag, or set \"baseUrl\" field in ~/.star/user-settings.json"
+            return Err(
+                "Base URL required. Set STAR_BASE_URL environment variable, use --base-url flag, or set \"baseUrl\" field in ~/.star/user-settings.json"
+                    .into(),
             );
-            crate::utils::logging::flush_and_exit(1);
         }
     };
 
@@ -297,8 +355,7 @@ async fn handle_commit_and_push(
     }
 
     if !has_changes {
-        println!("No changes to commit. Working directory is clean.");
-        crate::utils::logging::flush_and_exit(1);
+        return Err("No changes to commit. Working directory is clean.".into());
     }
 
     println!("git status: Changes detected");
@@ -349,8 +406,7 @@ async fn handle_commit_and_push(
     }
 
     if commit_message.is_empty() {
-        println!("Failed to generate commit message");
-        crate::utils::logging::flush_and_exit(1);
+        return Err("Failed to generate commit message".into());
     }
 
     // Clean the commit message
@@ -380,8 +436,7 @@ async fn handle_commit_and_push(
     }
 
     if !commit_success {
-        println!("git commit: Failed to create commit");
-        crate::utils::logging::flush_and_exit(1);
+        return Err("git commit: Failed to create commit".into());
     }
 
     // Try to push
@@ -403,8 +458,7 @@ async fn handle_commit_and_push(
     }
 
     if !push_success {
-        println!("git push: Push failed");
-        crate::utils::logging::flush_and_exit(1);
+        return Err("git push: Push failed".into());
     }
 
     Ok(())
@@ -495,5 +549,136 @@ mod tests {
             !std::path::Path::new("/tmp/starcode-pwned").exists(),
             "the message must never be evaluated by the shell"
         );
+    }
+
+    // ── 参数解析（旧 `git_wrapper` 里重复 chain 的等价行为）────────────────
+
+    #[test]
+    fn parse_args_accepts_directory_and_other_flags() {
+        let parsed = parse_commit_and_push_args(vec![
+            "-d".to_string(),
+            "sub".to_string(),
+            "-m".to_string(),
+            "star-4".to_string(),
+            "--max-tool-rounds".to_string(),
+            "7".to_string(),
+        ])
+        .expect("parse");
+        match parsed {
+            GitCommand::CommitAndPush {
+                directory,
+                api_key,
+                base_url,
+                model,
+                max_tool_rounds,
+            } => {
+                assert_eq!(directory, "sub");
+                assert_eq!(api_key, None);
+                assert_eq!(base_url, None);
+                assert_eq!(model.as_deref(), Some("star-4"));
+                assert_eq!(max_tool_rounds, 7);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_defaults_directory_to_dot() {
+        let parsed = parse_commit_and_push_args(Vec::new()).expect("parse");
+        match parsed {
+            GitCommand::CommitAndPush {
+                directory,
+                max_tool_rounds,
+                ..
+            } => {
+                assert_eq!(directory, ".");
+                assert_eq!(max_tool_rounds, 400);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_rejects_unknown_flags() {
+        assert!(parse_commit_and_push_args(vec!["--nope".to_string()]).is_err());
+    }
+
+    // ── CwdGuard ──────────────────────────────────────────────────────────
+
+    /// 守卫离开作用域必须恢复原 cwd，包括 `?` 提前返回的路径。
+    #[test]
+    fn cwd_guard_restores_original_directory_on_drop() {
+        let original = std::env::current_dir().expect("cwd");
+        let nested = tempfile::tempdir().expect("tempdir");
+        // 切到另一个目录，模拟 `-d <目录>`。
+        {
+            let _guard = CwdGuard::capture().expect("capture");
+            std::env::set_current_dir(nested.path()).expect("chdir");
+            assert_ne!(std::env::current_dir().expect("cwd"), original);
+        }
+        assert_eq!(std::env::current_dir().expect("cwd"), original);
+    }
+
+    #[test]
+    fn cwd_guard_restores_on_early_return_path() {
+        let original = std::env::current_dir().expect("cwd");
+        let nested = tempfile::tempdir().expect("tempdir");
+        let result: Result<(), Box<dyn std::error::Error>> = (|| {
+            let _guard = CwdGuard::capture()?;
+            std::env::set_current_dir(nested.path())?;
+            // 模拟 `?` 提前返回
+            Err("boom".into())
+        })();
+        assert!(result.is_err());
+        assert_eq!(std::env::current_dir().expect("cwd"), original);
+    }
+
+    // ── 无 API key 返回 Err，不退出进程 ───────────────────────────────────
+
+    /// 旧实现在这里 `process::exit(1)`；TUI 调用会被直接杀死。
+    #[tokio::test]
+    async fn missing_api_key_returns_error_instead_of_exiting() {
+        /// 进程级环境变量的 RAII 恢复，保证 panic 时也不会污染后续测试。
+        struct EnvGuard {
+            key: &'static str,
+            previous: Option<std::ffi::OsString>,
+        }
+        impl EnvGuard {
+            fn set(key: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+                let previous = std::env::var_os(key);
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+                Self { key, previous }
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        // 隔离配置目录：避免读本机 `~/.star/user-settings.json`，也避免写它。
+        // 放在工作树的 target 下（已被 gitignore），不污染仓库也不落到系统临时目录。
+        let config_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("git-commit-and-push-config-{}", std::process::id()));
+        std::fs::create_dir_all(&config_dir).expect("temp config dir");
+        let _config_guard = EnvGuard::set("STAR_CONFIG_DIR", Some(config_dir.as_os_str()));
+        let _api_key_guard = EnvGuard::set("STAR_API_KEY", None);
+
+        let err = handle_commit_and_push(None, None, None, 1)
+            .await
+            .expect_err("missing API key must be an error, not a process exit");
+        let message = err.to_string();
+        assert!(
+            message.contains("API key required"),
+            "unexpected error: {message}"
+        );
+        // 清理本次的临时目录；失败不影响断言。
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 }
