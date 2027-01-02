@@ -55,6 +55,33 @@ impl MemoryType {
     }
 }
 
+/// 判断记忆来源字符串是否形如文件系统路径。
+///
+/// 只有显式路径形态才按「文件存在性」校验：以 `/`、`\`、`./`、`../` 开头，
+/// `Path::is_absolute()` 为真，或带 Windows 盘符前缀（`C:\` / `C:/`）。
+/// `<scheme>:` 形式的逻辑来源（如 `slash:/local-memory`、`http://...`）以及
+/// 不带 `./` 前缀的纯相对名（如 `notes/missing.md`）一律视为非路径。
+pub(crate) fn source_is_filesystem_path(source: &str) -> bool {
+    if source.is_empty() {
+        return false;
+    }
+    if source.starts_with('/')
+        || source.starts_with('\\')
+        || source.starts_with("./")
+        || source.starts_with("../")
+    {
+        return true;
+    }
+    if std::path::Path::new(source).is_absolute() {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 /// 分类记忆条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassifiedMemory {
@@ -267,10 +294,13 @@ impl ClassifiedMemoryManager {
     }
 
     /// 验证记忆是否仍然有效（记忆漂移防御）
+    ///
+    /// 仅当 `source` 明确是文件系统路径时，才检查该路径是否存在；
+    /// 逻辑来源（如 `slash:/local-memory` 这类 `<scheme>:` 标识）不参与路径存在性检查。
     pub fn validate_memory(&self, memory: &ClassifiedMemory) -> bool {
         // 检查引用的文件是否仍然存在
         if let Some(source) = &memory.source {
-            if source.contains('/') || source.contains('\\') {
+            if source_is_filesystem_path(source) {
                 return std::path::Path::new(source).exists();
             }
         }
@@ -330,5 +360,74 @@ mod tests {
         assert!(!results.is_empty());
         // Project memory should rank higher
         assert_eq!(results[0].id, "1");
+    }
+
+    fn memory_with_source(source: Option<&str>) -> ClassifiedMemory {
+        ClassifiedMemory {
+            id: "t1".to_string(),
+            memory_type: MemoryType::User,
+            title: "T".to_string(),
+            content: "hello world".to_string(),
+            tags: Vec::new(),
+            relevance_score: 0.5,
+            created_at: 0,
+            accessed_at: 0,
+            access_count: 0,
+            source: source.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_source_is_filesystem_path_classification() {
+        // 逻辑来源不按路径处理
+        assert!(!source_is_filesystem_path("slash:/local-memory"));
+        assert!(!source_is_filesystem_path("https://example.com/a"));
+        assert!(!source_is_filesystem_path("notes/missing.md"));
+        assert!(!source_is_filesystem_path(""));
+        // 显式文件系统路径形态
+        assert!(source_is_filesystem_path("/tmp/foo.md"));
+        assert!(source_is_filesystem_path("\\tmp\\foo.md"));
+        assert!(source_is_filesystem_path("./notes/a.md"));
+        assert!(source_is_filesystem_path("../notes/a.md"));
+        assert!(source_is_filesystem_path("C:\\Users\\a\\note.md"));
+        assert!(source_is_filesystem_path("C:/Users/a/note.md"));
+    }
+
+    #[test]
+    fn test_validate_memory_accepts_logical_slash_source() {
+        let mgr = ClassifiedMemoryManager::new(PathBuf::from("/tmp/test_memory_validate"));
+        // 修复前：`"slash:/local-memory"` 含 `/`，Path::exists() 为 false → 被拒
+        assert!(mgr.validate_memory(&memory_with_source(Some("slash:/local-memory"))));
+    }
+
+    #[test]
+    fn test_validate_memory_accepts_none_source() {
+        let mgr = ClassifiedMemoryManager::new(PathBuf::from("/tmp/test_memory_validate"));
+        assert!(mgr.validate_memory(&memory_with_source(None)));
+    }
+
+    #[test]
+    fn test_validate_memory_checks_existing_and_missing_files() {
+        let mgr = ClassifiedMemoryManager::new(PathBuf::from("/tmp/test_memory_validate"));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("existing.md");
+        std::fs::write(&existing, "x").expect("write");
+        assert!(mgr.validate_memory(&memory_with_source(Some(
+            existing.to_string_lossy().as_ref()
+        ))));
+
+        let missing = dir.path().join("missing.md");
+        assert!(!mgr.validate_memory(&memory_with_source(Some(
+            missing.to_string_lossy().as_ref()
+        ))));
+    }
+
+    #[test]
+    fn test_validate_memory_relative_name_is_not_a_path() {
+        let mgr = ClassifiedMemoryManager::new(PathBuf::from("/tmp/test_memory_validate"));
+        // 不带 `./` 前缀的相对名视为逻辑标识，不检查存在性
+        assert!(mgr.validate_memory(&memory_with_source(Some("notes/missing.md"))));
+        // 显式相对路径仍按漂移防御检查，文件不存在则拒绝
+        assert!(!mgr.validate_memory(&memory_with_source(Some("./notes/missing.md"))));
     }
 }
