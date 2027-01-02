@@ -36,10 +36,13 @@
 //!     循环变量，未绑定变量（`cat $FILE`）与命令替换（`cat $(echo x)`）仍按
 //!     动态命中。
 //!   * `find`/`fd` 默认按元数据只读命令处理；出现 `-delete`/`-fprint*`/`-fls`
-//!     或 `-exec` 等动作时按动态命中，除非 `-exec` 目标是只读命令且带
-//!     `-name`/`-iname`/`-path` 过滤器（过滤器通配不得能匹配敏感文件名）。
-//!     因此 `find . -exec cat {} +`、`find . -exec rm {} +`、`find . -delete`
-//!     命中；`find . -name '*.rs' -exec cat {} +` 不命中；字面量 `.env` 仍命中。
+//!     或 `-exec`/`-execdir`/`-x`/`-X` 等动作时按动态命中，除非 exec 目标是
+//!     只读命令且被安全过滤器约束（`-name`/`-iname`/`-path`，fd 另有 `-e`/`-g`；
+//!     过滤器通配不得能匹配敏感文件名）。`find` 的过滤器必须在 exec 之前且
+//!     不得用 `-o`/`!` 组合；exec 段里的字面量敏感路径按具体类别命中，
+//!     未绑定变量按动态命中。因此 `find . -exec cat {} +`、
+//!     `find . -execdir cat {} +`、`fd -x cat {}`、`find . -exec cat .env \;`
+//!     命中；`find . -name '*.rs' -exec cat {} +`、`fd -e rs -x cat {}` 不命中。
 //!   * 通配列表本身若可能匹配敏感文件名（`*`、`*.env` 等）仍按动态命中；
 //!     `for d in src/*/` 这类目录通配不视为敏感列表，`$d` 在只读命令里可用。
 //!   * 解析失败、语法错误、超过长度/节点/子命令/嵌套上限一律按动态命中（失败关闭）。
@@ -225,6 +228,16 @@ const SENSITIVE_GLOB_SAMPLES: [&str; 7] = [
     "key.pem",
     ".git-credentials",
 ];
+
+/// fd 的扩展名过滤是否安全：扩展名是确定字面量、不含路径分隔符与通配，
+/// 且拼出的 `*.<ext>` 不可能匹配敏感文件名（`pem`、`env`、`git-credentials` 等）。
+/// 隐藏文件开关（`-H/--hidden`）不改变文件名匹配口径，不参与判定。
+fn fd_extension_is_safe(ext: &str) -> bool {
+    if ext.is_empty() || ext.contains(['/', '\\', '*', '?', '[', ']']) {
+        return false;
+    }
+    glob_pattern_is_safe(&format!("*.{ext}"))
+}
 
 /// 通配模式是否可能匹配任一敏感文件名。模式无法解析时按不安全处理（失败关闭）。
 fn glob_pattern_is_safe(pattern: &str) -> bool {
@@ -1098,15 +1111,28 @@ impl<'a> Analyzer<'a> {
 
     /// `find` / `fd` 的写动作与 `-exec` 目标检查。
     ///
-    /// - 出现 `-delete` / `-fprint*` / `-fls` / `-ok*` 等动作：动态命中；
-    /// - `-exec` / `-execdir` / `-x` 的目标必须是只读命令，且整条命令带有
-    ///   安全的 `-name` / `-iname` / `-path` / `-e` / `-g` 过滤器，否则动态命中
-    ///   （`find . -exec cat {} +` 没有过滤器，命中）。
+    /// 规则（失败关闭，宁可多问一次）：
+    /// - `-delete` / `-fprint*` / `-fls` / `-ok*` 等写动作：动态命中（不可保存）；
+    /// - exec 段内的参数：字面量敏感路径（`-exec cat .env \;`）返回具体类别；
+    ///   含未绑定变量 / 命令替换的参数按动态命中（`-exec grep $PAT {} \;`）；
+    /// - exec 目标必须是只读命令（`READ_ONLY_EXEC_TARGETS`），且必须是字面量
+    ///   （`-exec $CMD {} \;` 无法静态判断，动态命中）；
+    /// - exec 必须被「不可能匹配敏感文件名」的过滤器约束：
+    ///   * `find`：安全 `-name`/`-iname`/`-path`/`-ipath`/`-lname`/`-ilname`
+    ///     必须出现在该 exec 之前，且之前不得出现 `-o`/`-or`/`!`/`-not`/`,`；
+    ///   * `fd`：安全 `-e`/`--extension`/`-g`/`--glob` 必须出现在 exec 之前
+    ///     （exec 会消费其后的全部参数，`-x` 之后的 `-e` 是目标命令的参数）；
+    ///   * 不安全的过滤器通配（`*`、`*.env`、`-e pem` 等）让 exec 动态命中。
+    ///
+    /// 因此 `find . -exec cat {} +`、`find . -execdir cat {} +`、
+    /// `find . -exec cat {} \; -name '*.rs'`、`fd -x cat {}`、
+    /// `fd --exec-batch cat {}` 命中；`find . -name '*.rs' -exec cat {} +`、
+    /// `fd -e rs -x cat {}` 放行。
     fn check_find_actions(
         &mut self,
         is_fd: bool,
         args: &[tree_sitter::Node],
-        _bindings: &Bindings,
+        bindings: &Bindings,
     ) -> Option<&'static str> {
         let mut texts: Vec<Option<String>> = Vec::with_capacity(args.len());
         for arg in args {
@@ -1114,8 +1140,20 @@ impl<'a> Analyzer<'a> {
         }
         let literal =
             |index: usize| -> Option<&str> { texts.get(index).and_then(|value| value.as_deref()) };
-        let mut index = 0;
+
+        // 第一遍：整条命令（含 exec 段内部）的字面量敏感路径返回具体类别，
+        // 让 `find . -exec cat .env \\;` 归为直接敏感命中而不是泛泛的动态命中。
+        for text in texts.iter().flatten() {
+            if let Some(kind) = check_literal_path(text) {
+                return Some(kind);
+            }
+        }
+
         let mut has_safe_filter = false;
+        let mut filter_unsafe = false;
+        let mut exec_seen = false;
+        let mut exec_unguarded = false;
+        let mut index = 0;
         while index < texts.len() {
             let Some(text) = literal(index) else {
                 index += 1;
@@ -1127,87 +1165,103 @@ impl<'a> Analyzer<'a> {
                     self.unsafe_dynamic += 1;
                     return Some(DYNAMIC);
                 }
+                // 逻辑组合：`-name '*.rs' -o -exec cat {} \\;` 的 exec 会作用到
+                // 不匹配过滤器的文件上；`! -name ...` 同理。保守视为过滤器失效。
+                "-o" | "-or" | "-not" | "!" | "," if !is_fd => {
+                    filter_unsafe = true;
+                    index += 1;
+                }
                 "-name" | "-iname" | "-path" | "-ipath" | "-lname" | "-ilname" => {
-                    let pattern = literal(index + 1);
-                    if let Some(pattern) = pattern {
-                        if let Some(kind) = check_literal_path(pattern) {
-                            return Some(kind);
-                        }
-                        if glob_pattern_is_safe(pattern) {
+                    match literal(index + 1) {
+                        Some(pattern) if glob_pattern_is_safe(pattern) => {
                             has_safe_filter = true;
                         }
+                        _ => filter_unsafe = true,
                     }
                     index += 2;
                 }
                 "-e" | "--extension" if is_fd => {
-                    let pattern = literal(index + 1);
-                    if pattern.is_some_and(|ext| !ext.contains(['/', '\\'])) {
-                        has_safe_filter = true;
+                    match literal(index + 1) {
+                        Some(ext) if fd_extension_is_safe(ext) => {
+                            has_safe_filter = true;
+                        }
+                        _ => filter_unsafe = true,
                     }
                     index += 2;
+                }
+                // `--extension=rs` 的 `=` 写法。
+                text if is_fd && text.starts_with("--extension=") => {
+                    if fd_extension_is_safe(&text["--extension=".len()..]) {
+                        has_safe_filter = true;
+                    } else {
+                        filter_unsafe = true;
+                    }
+                    index += 1;
                 }
                 "-g" | "--glob" if is_fd => {
                     if literal(index + 1).is_some_and(glob_pattern_is_safe) {
                         has_safe_filter = true;
+                    } else {
+                        filter_unsafe = true;
                     }
                     index += 2;
                 }
                 "-exec" | "-execdir" | "-x" | "-X" | "--exec" | "--exec-batch" => {
-                    let target = literal(index + 1)?;
+                    let is_find_exec = matches!(text, "-exec" | "-execdir");
+                    // 非 fd 命令一律按 find 规则从严（含未知的 `-x` 变体）。
+                    let strict_find = !is_fd || is_find_exec;
+                    exec_seen = true;
+                    if strict_find && (!has_safe_filter || filter_unsafe) {
+                        // find 的 exec 在过滤器之前（`find . -exec cat {} \\; -name '*.rs'`）：
+                        // exec 已作用于全部文件，后面的过滤器约束不了它。
+                        exec_unguarded = true;
+                    }
+                    let Some(target) = literal(index + 1) else {
+                        // 目标含展开（`-exec $CMD {} \\;`）：无法静态判断。
+                        self.unsafe_dynamic += 1;
+                        return Some(DYNAMIC);
+                    };
                     let target = target.rsplit(['/', '\\']).next().unwrap_or(target);
                     if !READ_ONLY_EXEC_TARGETS.contains(&target) {
-                        // exec 目标是写/非只读命令（`find . -exec rm {} +`）：
+                        // exec 目标是写/非只读命令（`find . -exec rm {} +`、`fd -X rm {}`）：
                         // 可能作用于任意文件（含 `.env`），不可保存授权。
                         self.unsafe_dynamic += 1;
                         return Some(DYNAMIC);
                     }
-                    // 跳过直到 `;` 或 `+` 结束。
+                    // exec 段：检查参数里的动态展开，直到 `;` / `+` 结束
+                    // （fd 省略 `;` 时到参数结尾）。exec 段内的 `-e`/`-g` 是
+                    // 目标命令自己的参数，不能当过滤器（`fd -x grep -e foo {}`）。
                     index += 2;
                     while index < texts.len() {
                         match literal(index) {
                             Some(";") | Some("+") => break,
-                            _ => index += 1,
+                            Some(_) => index += 1,
+                            None => {
+                                // 非字面量参数：未绑定变量 / 命令替换按动态命中。
+                                if let Some(hit) = self.check_arg(
+                                    args[index],
+                                    bindings,
+                                    ArgPolicy::ReadOnlyContent,
+                                ) {
+                                    return Some(hit);
+                                }
+                                index += 1;
+                            }
                         }
                     }
                 }
                 _ => index += 1,
             }
         }
-        if is_fd {
-            // fd 默认不列隐藏文件，但 -H/--hidden 会列出；有写动作或 exec 时
-            // 必须带安全过滤器。
-            let exec = texts
-                .iter()
-                .any(|t| matches!(t.as_deref(), Some("-x" | "-X" | "--exec" | "--exec-batch")));
-            if exec && !has_safe_filter {
+        if exec_seen {
+            // find 的 exec 在出现时已按「之前的过滤器」判定（exec_unguarded）；
+            // fd 的 `-e`/`-g` 是 OR 组合且只能出现在 exec 之前，按整条命令判定。
+            let unguarded = exec_unguarded || (is_fd && (!has_safe_filter || filter_unsafe));
+            if unguarded {
+                // 没有安全过滤器的 exec（`find . -exec cat {} +`、`fd -x cat {}`）：
+                // 可能读到任意文件（含 `.env`），不可保存授权。
+                self.unsafe_dynamic += 1;
                 return Some(DYNAMIC);
-            }
-            return None;
-        }
-        let exec = texts
-            .iter()
-            .any(|t| matches!(t.as_deref(), Some("-exec" | "-execdir")));
-        if exec && !has_safe_filter {
-            // 没有安全过滤器的 exec（`find . -exec cat {} +`）：可能读到
-            // 任意文件（含 `.env`），不可保存授权。
-            self.unsafe_dynamic += 1;
-            return Some(DYNAMIC);
-        }
-        // 带安全过滤器（如 `-name '*.rs'`）：exec 只会作用在匹配项上；
-        // 若某个过滤器通配可能命中敏感文件名，按动态命中处理。
-        if exec {
-            for index in 0..texts.len() {
-                if matches!(
-                    literal(index),
-                    Some("-name" | "-iname" | "-path" | "-ipath" | "-lname" | "-ilname")
-                ) {
-                    if let Some(pattern) = literal(index + 1) {
-                        if !glob_pattern_is_safe(pattern) {
-                            self.unsafe_dynamic += 1;
-                            return Some(DYNAMIC);
-                        }
-                    }
-                }
             }
         }
         None
@@ -2342,6 +2396,92 @@ mod tests {
             variable.0
         )
         .is_err());
+    }
+
+    /// `find -execdir` 与 `fd -x/--exec-batch` 的边界：
+    /// 无安全过滤器或非只读目标一律命中且不可保存；只读目标 + 不可能命中
+    /// 敏感名的过滤器保持放行。
+    #[test]
+    fn execdir_and_fd_exec_boundaries() {
+        // 命中（动态或直接敏感）且不可保存
+        for command in [
+            "find . -execdir cat {} +",
+            "find . -execdir cat {} \\;",
+            "find . -execdir cat {} \\; -name '*.rs'",
+            "find . -name '*.env' -execdir cat {} \\;",
+            "find . -name '*' -exec cat {} \\;",
+            "find . -iname '*.pem' -exec cat {} \\;",
+            "find . -name '*.rs' -exec cat {} \\; -o -name '*.env'",
+            "find . -name '*.rs' -exec cat {} \\; -delete",
+            "find . -name '*.rs' -exec sh -c 'cat .env' \\;",
+            "find . -name '*.rs' -exec grep $PAT {} \\;",
+            "fd -x cat {}",
+            "fd --exec-batch cat {}",
+            "fd -X rm {}",
+            "fd -e rs -X rm {}",
+            "fd -e env -x cat {}",
+            "fd -e pem -x cat {}",
+            "fd -g '*.env' -x cat {}",
+            "fd -H -x cat {}",
+        ] {
+            assert!(command_hit(command).is_some(), "应命中：{command}");
+            assert!(!dynamic_grantable(command), "不可保存：{command}");
+        }
+        // exec 参数里的字面量敏感路径归为直接敏感命中
+        for command in [
+            "find . -exec cat .env \\;",
+            "find . -name '*.rs' -exec cat .env \\;",
+            "find . -name '*.rs' -exec grep -f .env {} \\;",
+            "find . -execdir cat .env \\;",
+        ] {
+            assert_eq!(command_hit(command), Some(".env"), "{command}");
+            assert_eq!(
+                guard_hit_kind("Bash", &json!({"command": command})).map(|(_, k)| k),
+                Some(HitKind::Sensitive),
+                "{command}"
+            );
+        }
+        // 非只读目标不可保存
+        for command in [
+            "find . -exec rm {} +",
+            "find . -exec cat {} +",
+            "fd -X rm {}",
+            "fd -x rm {}",
+        ] {
+            assert_eq!(
+                guard_hit_kind("Bash", &json!({"command": command})).map(|(_, k)| k),
+                Some(HitKind::Dynamic),
+                "{command}"
+            );
+            assert!(!dynamic_grantable(command), "{command}");
+        }
+        // 只读目标 + 不可能命中敏感名的过滤器：放行
+        for command in [
+            "find . -name '*.rs' -execdir cat {} \\;",
+            "find . -name '*.rs' -exec cat {} + | wc -l",
+            "fd -e rs -x cat {}",
+            "fd --extension rs --exec-batch cat {}",
+            "fd . -e rs -x cat {} \\;",
+            "fd -e rs -x cat {} \\;",
+        ] {
+            assert_eq!(command_hit(command), None, "{command}");
+        }
+        // 过滤器含通配/否定/逻辑组合或位于 exec 之后：放行前提不成立
+        for command in [
+            "find . -name '*.rs' -o -name '*.env' -exec cat {} \\;",
+            "find . ! -name '*.rs' -exec cat {} \\;",
+            "find . -name '*.rs' -exec cat {} \\; -name '*.env'",
+            "find . -exec $CMD {} \\;",
+            "fd -e 'r*' -x cat {}",
+            "fd -x grep -e foo {}",
+            "fd -x cat {} -e rs",
+        ] {
+            assert!(command_hit(command).is_some(), "应命中：{command}");
+            assert!(!dynamic_grantable(command), "不可保存：{command}");
+        }
+        // xargs 不在 check_find_actions 范围内（未扩大改动面，记录在报告）
+        assert_eq!(command_hit("find . | xargs cat"), None);
+        assert_eq!(command_hit("ls | xargs rm"), None);
     }
 
     #[test]
