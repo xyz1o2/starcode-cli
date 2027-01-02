@@ -147,6 +147,26 @@ async fn load_claude_json_config(path: &Path) -> Result<WindsurfMcpConfig, McpEr
     })
 }
 
+/// 容错读取用户级 `~/.claude.json`。
+///
+/// `~/.claude.json` 是外部工具的全局状态文件，包含大量与 MCP 无关的字段。
+/// 任何读取或解析失败（文件消失、JSON 非法、字段类型不符）都只记一条日志
+/// （仅路径与错误摘要，不落文件内容）并返回空配置，避免一个损坏的外部文件
+/// 阻断 starcode 自己的所有 MCP 作用域。
+async fn load_claude_json_config_tolerant(path: &Path) -> WindsurfMcpConfig {
+    match load_claude_json_config(path).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            crate::utils::logging::append_debug_log_line(&format!(
+                "[MCP] 忽略无法解析的 ~/.claude.json（{}）: {}",
+                path.display(),
+                err
+            ));
+            WindsurfMcpConfig::default()
+        }
+    }
+}
+
 /// 读**单个**作用域的 MCP 配置。
 ///
 /// 写操作（`/mcp add` 等）必须用它：写回用户级文件会破坏别人的配置，
@@ -211,22 +231,34 @@ pub async fn load_effective_mcp_config() -> Result<WindsurfMcpConfig, McpError> 
         let path = project_star_mcp_path();
         path.exists().then_some(path)
     };
-    load_effective_mcp_config_with(&cwd, project_dot.as_deref(), project_star.as_deref()).await
+    let user_claude = user_claude_json_path();
+    load_effective_mcp_config_with(
+        &cwd,
+        project_dot.as_deref(),
+        project_star.as_deref(),
+        user_claude.as_deref(),
+    )
+    .await
 }
 
-/// `load_effective_mcp_config` 的可测试实现：项目级配置路径与信任判定用的 cwd
-/// 由调用方显式给出。用户级作用域仍从隔离的全局配置根读取。
+/// `load_effective_mcp_config` 的可测试实现：项目级配置路径、信任判定用的 cwd
+/// 与用户级 `~/.claude.json` 路径由调用方显式给出。`user_claude` 为 `None` 时
+/// 跳过该作用域（与隔离全局配置根的行为一致）。
+///
+/// 用户级 `~/.claude.json` 走容错读取：读取/解析失败时记日志并忽略该层，
+/// 不影响 `~/.star/mcp.json` 与项目级配置；其余层的错误仍原样传播。
 pub(crate) async fn load_effective_mcp_config_with(
     cwd: &Path,
     project_dot: Option<&Path>,
     project_star: Option<&Path>,
+    user_claude: Option<&Path>,
 ) -> Result<WindsurfMcpConfig, McpError> {
     let mut merged = WindsurfMcpConfig::default();
     let project_allowed = project_mcp_stdio_allowed(cwd);
 
-    // user (~/.claude.json)
-    if let Some(path) = user_claude_json_path() {
-        let cfg = load_claude_json_config(&path).await?;
+    // user (~/.claude.json) —— 外部工具文件，损坏时只忽略该层
+    if let Some(path) = user_claude {
+        let cfg = load_claude_json_config_tolerant(path).await;
         merge_into(&mut merged, cfg);
     }
 
@@ -270,7 +302,14 @@ pub async fn load_effective_mcp_servers() -> Result<Vec<McpServerEntry>, McpErro
         let path = project_star_mcp_path();
         path.exists().then_some(path)
     };
-    load_effective_mcp_servers_with(&cwd, project_dot.as_deref(), project_star.as_deref()).await
+    let user_claude = user_claude_json_path();
+    load_effective_mcp_servers_with(
+        &cwd,
+        project_dot.as_deref(),
+        project_star.as_deref(),
+        user_claude.as_deref(),
+    )
+    .await
 }
 
 /// `load_effective_mcp_servers` 的可测试实现，与
@@ -279,6 +318,7 @@ pub(crate) async fn load_effective_mcp_servers_with(
     cwd: &Path,
     project_dot: Option<&Path>,
     project_star: Option<&Path>,
+    user_claude: Option<&Path>,
 ) -> Result<Vec<McpServerEntry>, McpError> {
     let mut merged = WindsurfMcpConfig::default();
     let mut sources: HashMap<String, McpConfigScope> = HashMap::new();
@@ -286,10 +326,10 @@ pub(crate) async fn load_effective_mcp_servers_with(
 
     let mut layers: Vec<(McpConfigScope, WindsurfMcpConfig)> = Vec::new();
 
-    if let Some(path) = user_claude_json_path() {
+    if let Some(path) = user_claude {
         layers.push((
             McpConfigScope::UserClaudeJson,
-            load_claude_json_config(&path).await?,
+            load_claude_json_config_tolerant(path).await,
         ));
     }
 
@@ -467,7 +507,7 @@ mod tests {
         .await
         .unwrap();
 
-        let before = load_effective_mcp_config_with(&project, Some(&dot_mcp), None)
+        let before = load_effective_mcp_config_with(&project, Some(&dot_mcp), None, None)
             .await
             .unwrap();
         assert!(
@@ -485,7 +525,7 @@ mod tests {
         );
 
         crate::core::config::trusted_folders::mark_dir_trusted_for_test(&project);
-        let after = load_effective_mcp_config_with(&project, Some(&dot_mcp), None)
+        let after = load_effective_mcp_config_with(&project, Some(&dot_mcp), None, None)
             .await
             .unwrap();
         assert!(
@@ -498,5 +538,168 @@ mod tests {
             Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
             None => std::env::remove_var("STAR_CONFIG_DIR"),
         }
+    }
+
+    /// 测试用：把 `STAR_CONFIG_DIR` 指向隔离目录并关闭文件日志，Drop 时恢复。
+    struct IsolatedConfigDir {
+        previous_config_dir: Option<std::ffi::OsString>,
+        previous_log_enabled: Option<std::ffi::OsString>,
+    }
+
+    impl IsolatedConfigDir {
+        fn new(dir: &Path) -> Self {
+            let previous_config_dir = std::env::var_os("STAR_CONFIG_DIR");
+            let previous_log_enabled = std::env::var_os("STAR_LOG_ENABLED");
+            std::env::set_var("STAR_CONFIG_DIR", dir);
+            std::env::set_var("STAR_LOG_ENABLED", "0");
+            Self {
+                previous_config_dir,
+                previous_log_enabled,
+            }
+        }
+    }
+
+    impl Drop for IsolatedConfigDir {
+        fn drop(&mut self) {
+            match self.previous_config_dir.take() {
+                Some(value) => std::env::set_var("STAR_CONFIG_DIR", value),
+                None => std::env::remove_var("STAR_CONFIG_DIR"),
+            }
+            match self.previous_log_enabled.take() {
+                Some(value) => std::env::set_var("STAR_LOG_ENABLED", value),
+                None => std::env::remove_var("STAR_LOG_ENABLED"),
+            }
+        }
+    }
+
+    /// 损坏的 `~/.claude.json` 只应被忽略，不得阻断项目 `.mcp.json` 与
+    /// `~/.star/mcp.json`；合法 claude.json 的 `mcpServers` 仍正常合并。
+    #[tokio::test]
+    async fn broken_claude_json_is_ignored_and_other_scopes_still_load() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let project = temp.path().join("project");
+        let isolated = temp.path().join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&isolated).unwrap();
+        let _guard = IsolatedConfigDir::new(&isolated);
+
+        let dot_mcp = project.join(".mcp.json");
+        tokio::fs::write(
+            &dot_mcp,
+            r#"{"mcpServers":{"project-http":{"type":"http","url":"https://example.invalid/mcp"}}}"#,
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            isolated.join("mcp.json"),
+            r#"{"mcpServers":{"user-star":{"type":"http","url":"https://example.invalid/star"}}}"#,
+        )
+        .await
+        .unwrap();
+
+        // 1. 非法 JSON：返回 Ok，项目 server 仍在，claude.json 不贡献任何 server。
+        let broken_claude = temp.path().join("broken-claude.json");
+        tokio::fs::write(&broken_claude, "{not valid json")
+            .await
+            .unwrap();
+        let cfg =
+            load_effective_mcp_config_with(&project, Some(&dot_mcp), None, Some(&broken_claude))
+                .await
+                .expect("损坏的 claude.json 不应让合并返回 Err");
+        assert!(
+            cfg.mcp_servers.contains_key("project-http"),
+            "项目 .mcp.json 的 http server 必须保留：{:?}",
+            cfg.mcp_servers.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !cfg.mcp_servers.contains_key("broken-claude"),
+            "损坏的 claude.json 不应贡献任何 server"
+        );
+
+        // 4. 同一份损坏 claude.json 不影响隔离目录下的 ~/.star/mcp.json。
+        assert!(
+            cfg.mcp_servers.contains_key("user-star"),
+            "~/.star/mcp.json 的 server 必须照常加载：{:?}",
+            cfg.mcp_servers.keys().collect::<Vec<_>>()
+        );
+
+        // 3. load_effective_mcp_servers_with 同样容错，并保留来源作用域。
+        let entries =
+            load_effective_mcp_servers_with(&project, Some(&dot_mcp), None, Some(&broken_claude))
+                .await
+                .expect("损坏的 claude.json 不应让 servers 列表返回 Err");
+        let project_entry = entries
+            .iter()
+            .find(|entry| entry.name == "project-http")
+            .expect("项目 server 应出现在 entries 中");
+        assert_eq!(project_entry.scope, McpConfigScope::ProjectDotMcp);
+        let star_entry = entries
+            .iter()
+            .find(|entry| entry.name == "user-star")
+            .expect("用户级 ~/.star/mcp.json server 应出现在 entries 中");
+        assert_eq!(star_entry.scope, McpConfigScope::UserStar);
+
+        // 字段类型不符（mcpServers 不是对象）同样按容错处理。
+        let wrong_shape_claude = temp.path().join("wrong-shape-claude.json");
+        tokio::fs::write(
+            &wrong_shape_claude,
+            r#"{"mcpServers":["not-an-object"],"numStartups":1}"#,
+        )
+        .await
+        .unwrap();
+        let cfg = load_effective_mcp_config_with(
+            &project,
+            Some(&dot_mcp),
+            None,
+            Some(&wrong_shape_claude),
+        )
+        .await
+        .expect("字段类型不符的 claude.json 不应让合并返回 Err");
+        assert!(cfg.mcp_servers.contains_key("project-http"));
+
+        // 2. 合法 claude.json 的 mcpServers 仍被合并，来源为 UserClaudeJson。
+        let valid_claude = temp.path().join("valid-claude.json");
+        tokio::fs::write(
+            &valid_claude,
+            r#"{"numStartups":7,"mcpServers":{"user-claude":{"type":"http","url":"https://example.invalid/mcp"}}}"#,
+        )
+        .await
+        .unwrap();
+        let cfg =
+            load_effective_mcp_config_with(&project, Some(&dot_mcp), None, Some(&valid_claude))
+                .await
+                .expect("合法 claude.json 应正常加载");
+        assert!(
+            cfg.mcp_servers.contains_key("user-claude"),
+            "合法 claude.json 的 mcpServers 应被合并：{:?}",
+            cfg.mcp_servers.keys().collect::<Vec<_>>()
+        );
+        assert!(cfg.mcp_servers.contains_key("project-http"));
+        let entries =
+            load_effective_mcp_servers_with(&project, Some(&dot_mcp), None, Some(&valid_claude))
+                .await
+                .expect("合法 claude.json 应正常加载");
+        let claude_entry = entries
+            .iter()
+            .find(|entry| entry.name == "user-claude")
+            .expect("合法 claude.json 的 server 应出现在 entries 中");
+        assert_eq!(claude_entry.scope, McpConfigScope::UserClaudeJson);
+
+        // 5. 反向确认：项目 .mcp.json 自身损坏时错误仍按原样传播。
+        let broken_dot = project.join("broken.mcp.json");
+        tokio::fs::write(&broken_dot, "{not valid json")
+            .await
+            .unwrap();
+        assert!(
+            load_effective_mcp_config_with(
+                &project,
+                Some(&broken_dot),
+                None,
+                Some(&broken_claude),
+            )
+            .await
+            .is_err(),
+            "starcode 自己的项目配置损坏时错误必须传播"
+        );
     }
 }
