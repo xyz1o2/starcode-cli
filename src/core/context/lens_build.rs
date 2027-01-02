@@ -3,6 +3,7 @@
 //! 本层只做确定性工作——walk + scope 评估 + tree-sitter 结构抽取 + 落盘；
 //! 语义半扇 F/R/S 由后续 cheap model 管线增强（见已删除的 docs/starlens-design.md P1）。
 
+use super::indexer::{sha256_file_hex, INDEX_MAX_FILE_BYTES};
 use super::lens::{ScopeRole, WholeIndex};
 use super::lens_extract::extract_structural;
 use super::lens_scope::{evaluate, ScopeProfile};
@@ -12,7 +13,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// 单文件读取上限：超过只记指纹、不解析，避免把超大文件读进内存。
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+/// 与索引器共用同一口径（`INDEX_MAX_FILE_BYTES`），不另写一份常量。
+pub(super) const MAX_FILE_BYTES: u64 = INDEX_MAX_FILE_BYTES;
 
 /// 漂移基线：受管对象 → 源内容 sha256。(de)serialize 为 `baseline.json`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,8 +117,11 @@ pub fn build_structural_index(root: &Path, profile: ScopeProfile) -> BuildResult
     }
 }
 
-fn hash_file(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|b| sha256_hex(&b))
+/// 流式计算文件指纹：内存占用与文件大小无关（Observe 角色与超限 Index
+/// 文件都走这里）。结果与 `sha256_hex(&std::fs::read(path)?)` 逐字节一致，
+/// `lens_drift` 的 `scan_current` 复用同一实现，保证漂移判定与基线同口径。
+pub(super) fn hash_file(path: &Path) -> Option<String> {
+    sha256_file_hex(path).ok()
 }
 
 /// 落盘：原子写 `lens.txt` + `baseline.json` 到 `.star/lens/`（目录自动创建）。
@@ -212,5 +217,66 @@ mod tests {
         };
         b.objects.insert("a.rs".into(), "deadbeef".into());
         assert_eq!(Baseline::from_json(&b.to_json()).unwrap(), b);
+    }
+
+    fn huge_source(prefix: &str) -> String {
+        let mut content = format!("{prefix}\n");
+        while content.len() as u64 <= MAX_FILE_BYTES {
+            content.push_str("// filler filler filler filler filler filler filler filler\n");
+        }
+        content
+    }
+
+    /// 超过上限的 Index 文件不解析、不建 entry，但两个大文件都记指纹
+    /// （流式哈希，与全量 sha256 一致）。
+    #[test]
+    fn oversized_index_and_observe_files_are_hashed_but_not_indexed() {
+        let root = tmp_root();
+        fs::create_dir_all(root.join("src/runtime")).unwrap();
+        fs::create_dir_all(root.join("src/utils")).unwrap();
+        fs::write(
+            root.join("src/runtime/huge_index.rs"),
+            huge_source("pub fn huge_index() {}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/utils/huge_observe.rs"),
+            huge_source("pub fn huge_observe() {}"),
+        )
+        .unwrap();
+        fs::write(root.join("src/runtime/small.rs"), "pub fn small() {}\n").unwrap();
+
+        let r = build_structural_index(&root, ScopeProfile::Core);
+
+        assert!(
+            r.stats.skipped_large >= 1,
+            "大 Index 文件应计入 skipped_large: {:?}",
+            r.stats
+        );
+        assert!(
+            !r.index
+                .entries
+                .iter()
+                .any(|e| e.object == "src/runtime/huge_index.rs"),
+            "大 Index 文件不应出现在 index.entries"
+        );
+        assert!(r
+            .index
+            .entries
+            .iter()
+            .any(|e| e.object == "src/runtime/small.rs"));
+
+        for rel in ["src/runtime/huge_index.rs", "src/utils/huge_observe.rs"] {
+            let sha = r
+                .baseline
+                .objects
+                .get(rel)
+                .unwrap_or_else(|| panic!("{rel} 必须出现在 baseline.objects"));
+            let expected =
+                crate::core::utils::paths::sha256_hex(&fs::read(root.join(rel)).unwrap());
+            assert_eq!(sha, &expected, "{rel} 的流式指纹必须等于全量 sha256");
+        }
+
+        fs::remove_dir_all(&root).ok();
     }
 }
