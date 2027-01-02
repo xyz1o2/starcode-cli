@@ -1702,6 +1702,8 @@ pub async fn cd(mut ctx: CommandContext<'_>, args: Vec<String>) -> CommandResult
             // project's values immediately so the next frame cannot show them.
             ctx.state.git_branch = None;
             ctx.state.git_status = None;
+            // 唤醒后台轮询，避免它正睡在 15–30 秒稳态间隔里导致状态栏长时间空白。
+            crate::runtime::background::request_git_status_refresh();
 
             let mut message = format!(
                 "Session moved to `{}`.\n\nThe conversation is unchanged. Sessions, memory, skills and the context index now resolve from this directory and refresh on the next turn.",

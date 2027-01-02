@@ -186,13 +186,18 @@ pub(super) fn chat_search_haystack(state: &ChatState) -> Vec<String> {
 /// 面板打开期间吞掉除下面这些键以外的一切 —— 漏一个就会表现为"打一个字进了主输入框"。
 pub(super) fn handle_chat_search_key(state: &mut ChatState, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // AltGr 字符（如德语/波兰语布局的 `{`、`[`、`@`）在 Windows 上由 crossterm
+    // 报告为 CONTROL|ALT；只有「修饰键成对出现或都缺失」时才插入字符。
+    let altgr_or_plain = ctrl == alt;
     match key.code {
         KeyCode::Esc => {
             close_chat_search(state);
             true
         }
-        // Ctrl+F 再按一次关掉自己；带 Shift 时顺手让全局文件搜索接手
-        KeyCode::Char('f') if ctrl => {
+        // 纯 Ctrl+F 再按一次关掉自己；带 Shift 时顺手让全局文件搜索接手。
+        // AltGr 的 'f' 不是快捷键，交给下面插入分支。
+        KeyCode::Char('f') if ctrl && !alt => {
             close_chat_search(state);
             !key.modifiers.contains(KeyModifiers::SHIFT)
         }
@@ -261,7 +266,7 @@ pub(super) fn handle_chat_search_key(state: &mut ChatState, key: KeyEvent) -> bo
             state.chat_search.cursor = state.chat_search.query.len();
             true
         }
-        KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
+        KeyCode::Char(c) if altgr_or_plain => {
             let cursor = clamp_cursor(&state.chat_search.query, state.chat_search.cursor);
             state.chat_search.query.insert(cursor, c);
             state.chat_search.cursor = cursor + c.len_utf8();
@@ -522,5 +527,43 @@ mod tests {
             ));
         }
         assert_eq!(state.chat_search.query, "");
+    }
+
+    /// AltGr（Windows 报告为 CONTROL|ALT）字符必须正常写入查询串；
+    /// 纯 Ctrl 的 'f' 仍关闭搜索，AltGr 的 'f' 走插入。
+    #[test]
+    fn altgr_chars_are_inserted_but_plain_ctrl_f_still_closes() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut state = ChatState::test_fixture();
+        state.chat_search.active = true;
+        for c in ['{', '[', '@'] {
+            assert!(handle_chat_search_key(
+                &mut state,
+                key(KeyCode::Char(c), altgr)
+            ));
+        }
+        assert_eq!(state.chat_search.query, "{[@");
+
+        // AltGr 的 'f' 是普通字符，不关闭面板。
+        assert!(handle_chat_search_key(
+            &mut state,
+            key(KeyCode::Char('f'), altgr)
+        ));
+        assert_eq!(state.chat_search.query, "{[@f");
+        assert!(state.chat_search.active);
+
+        // 无修饰键字符照常插入。
+        assert!(handle_chat_search_key(
+            &mut state,
+            key(KeyCode::Char('a'), KeyModifiers::NONE)
+        ));
+        assert_eq!(state.chat_search.query, "{[@fa");
+
+        // 纯 Ctrl+F 关闭面板。
+        assert!(handle_chat_search_key(
+            &mut state,
+            key(KeyCode::Char('f'), KeyModifiers::CONTROL)
+        ));
+        assert!(!state.chat_search.active);
     }
 }
