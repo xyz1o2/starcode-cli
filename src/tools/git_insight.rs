@@ -4,7 +4,10 @@ use crate::core::tools::tools::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
+
+/// git/gh 子进程的统一超时时间，避免 git 卡住时永久挂起。
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct GitInsightTool {
@@ -218,12 +221,29 @@ impl BaseDeclarativeTool for GitInsightTool {
     }
 }
 
-fn repository_command(program: &str, working_dir: &Path) -> Command {
+/// 构造 git/gh 子进程命令，返回 tokio 异步命令以便在 worker 线程上 `.await`，
+/// 不再阻塞 tokio 运行时线程。
+fn repository_command(program: &str, working_dir: &Path) -> tokio::process::Command {
     // 复用工作树管理的清理规则，防止父进程环境把 Git 重定向到主仓库。
     let mut command = tokio::process::Command::new(program);
     crate::agent::worktree::clear_git_repository_env(&mut command);
     command.current_dir(working_dir);
-    command.into_std()
+    command
+}
+
+/// 以异步方式执行子进程并附带超时；超时后子进程会被杀掉（`kill_on_drop`）。
+async fn output_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let program = cmd.as_std().get_program().to_string_lossy().into_owned();
+    // 超时丢弃 future 时杀掉子进程，避免残留孤儿进程。
+    cmd.kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(format!("git command timed out: {program}").into()),
+    }
 }
 
 /// 模型提供的自由文本参数不得以 `-` 开头，避免被 git/gh 当成选项解析
@@ -265,13 +285,14 @@ async fn ensure_reset_ref_is_commit(
     working_dir: &Path,
     reference: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let output = repository_command("git", working_dir)
+    let mut rev_cmd = repository_command("git", working_dir);
+    rev_cmd
         .arg("rev-parse")
         .arg("--verify")
         .arg("--quiet")
         .arg("--end-of-options")
-        .arg(format!("{reference}^{{commit}}"))
-        .output()?;
+        .arg(format!("{reference}^{{commit}}"));
+    let output = output_with_timeout(rev_cmd, GIT_COMMAND_TIMEOUT).await?;
     if !output.status.success() {
         return Err(format!("reset branch must resolve to a commit: '{reference}'").into());
     }
@@ -309,7 +330,7 @@ async fn execute_git_command(
             cmd.arg(format!("--head={}", b));
         }
 
-        let output = cmd.output()?;
+        let output = output_with_timeout(cmd, GIT_COMMAND_TIMEOUT).await?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(format!("gh pr create failed: {}", err).into());
@@ -486,7 +507,7 @@ async fn execute_git_command(
                 cmd.arg("--since=3.months.ago");
             }
 
-            let output = cmd.output()?;
+            let output = output_with_timeout(cmd, GIT_COMMAND_TIMEOUT).await?;
             if !output.status.success() {
                 let err = String::from_utf8_lossy(&output.stderr).to_string();
                 return Err(format!("Git command failed: {}", err).into());
@@ -527,7 +548,7 @@ async fn execute_git_command(
             }
             hash_cmd.arg("--").arg(target_path);
 
-            let hash_output = hash_cmd.output()?;
+            let hash_output = output_with_timeout(hash_cmd, GIT_COMMAND_TIMEOUT).await?;
             if !hash_output.status.success() {
                 return Err("Failed to get commit history for file".into());
             }
@@ -563,7 +584,7 @@ async fn execute_git_command(
             show_cmd.arg("show").arg("--name-only").arg("--format=");
             show_cmd.args(&hash_list);
 
-            let show_output = show_cmd.output()?;
+            let show_output = output_with_timeout(show_cmd, GIT_COMMAND_TIMEOUT).await?;
             let show_content = String::from_utf8_lossy(&show_output.stdout);
 
             for line in show_content.lines() {
@@ -590,7 +611,7 @@ async fn execute_git_command(
         _ => return Err("Invalid command".into()),
     }
 
-    let output = cmd.output()?;
+    let output = output_with_timeout(cmd, GIT_COMMAND_TIMEOUT).await?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
@@ -604,8 +625,11 @@ async fn execute_git_command(
 mod tests {
     use super::*;
 
+    /// 测试夹具用的同步 git 辅助：`repository_command` 现在返回 tokio 命令，
+    /// 这里转换回 `std::process::Command` 以保留同步调用方式。
     fn git(root: &Path, args: &[&str]) -> String {
         let output = repository_command("git", root)
+            .into_std()
             .args(args)
             .output()
             .expect("run fixture git command");
@@ -749,7 +773,8 @@ mod tests {
     fn git_and_gh_commands_clear_repository_environment_and_bind_working_dir() {
         let worktree = tempfile::tempdir().expect("create worktree directory");
         for program in ["git", "gh"] {
-            let command = repository_command(program, worktree.path());
+            // tokio::process::Command 不暴露 get_current_dir/get_envs，转回 std 读取检查。
+            let command = repository_command(program, worktree.path()).into_std();
             assert_eq!(command.get_current_dir(), Some(worktree.path()));
             for key in [
                 "GIT_DIR",
@@ -1198,5 +1223,49 @@ mod tests {
                 "{field}: {description}"
             );
         }
+    }
+
+    /// 子进程超过超时时间必须返回错误，且错误信息含 `timed out` 与命令名。
+    #[tokio::test]
+    async fn output_with_timeout_returns_error_when_command_hangs() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("timeout");
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg("sleep 2");
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "ping -n 4 127.0.0.1 > nul"]);
+            c
+        };
+        cmd.kill_on_drop(true);
+
+        let err = output_with_timeout(cmd, Duration::from_millis(100))
+            .await
+            .expect_err("hanging command must time out");
+        let message = err.to_string();
+        assert!(message.contains("timed out"), "{message}");
+        assert!(
+            message.contains("sh") || message.contains("cmd"),
+            "timeout message should name the command: {message}"
+        );
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// 正常结束的子进程在超时内应返回输出。
+    #[tokio::test]
+    async fn output_with_timeout_returns_output_for_fast_command() {
+        let (_config_guard, _log_guard, config_dir) = isolate_test_env("timeout-ok");
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("--version");
+        let output = output_with_timeout(cmd, Duration::from_secs(10))
+            .await
+            .expect("git --version must finish in time");
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("git version"));
+        let _ = std::fs::remove_dir_all(&config_dir);
     }
 }
